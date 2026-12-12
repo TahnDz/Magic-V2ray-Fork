@@ -839,13 +839,24 @@ async function fetchSubscription(category, url, isReload = false) {
 
     const userAgent = (profiles[category]?.useragent || "").trim() || DEFAULT_SUB_USERAGENT;
 
+    // The Subscription-Userinfo response header (quota / expiry) is appended
+    // after the body by curl's %header{} write-out, behind a marker line.
     const cmd = `${MODDIR}/bin/curl ${viaProxy} ${tlsArgs} -sSL -f --max-redirs 3 ` +
                 `-A ${shQuote(userAgent)} ` +
                 `--proto '=http,https' --proto-redir '=http,https' ` +
+                `-w ${shQuote('\\n' + SUB_USERINFO_MARK + '%header{subscription-userinfo}')} ` +
                 `--max-time 15 ${shQuote(url)}`;
 
-    execShell(cmd, (res) => {
+    execShell(cmd, (out) => {
         hideLoading();
+
+        let res = out || '';
+        let userinfo = '';
+        const markAt = res.lastIndexOf(SUB_USERINFO_MARK);
+        if (markAt !== -1) {
+            userinfo = res.slice(markAt + SUB_USERINFO_MARK.length).trim();
+            res = res.slice(0, markAt);
+        }
 
         if (!res || res.trim() === "") {
             return showToast(t('toast_fetch_failed'), "error");
@@ -865,8 +876,83 @@ async function fetchSubscription(category, url, isReload = false) {
             }
         }
 
-        parseAndAppendNodes(category, extractUrisFromText(parsedContent), url, isReload);
+        const uris = extractUrisFromText(parsedContent);
+
+        // Quota / expiry from the Subscription-Userinfo response header, stored before
+        // parseAndAppendNodes() so its single saveProfiles()/renderProfiles() includes it.
+        // A reload without the header clears a stale value.
+        if (uris.length) {
+            if (!profiles[category]) profiles[category] = { url: url, nodes: [] };
+            const usage = parseSubUserinfo(userinfo);
+            if (usage) profiles[category].usage = usage; else delete profiles[category].usage;
+        }
+
+        parseAndAppendNodes(category, uris, url, isReload);
     });
+}
+
+// Marker between the subscription body and the Subscription-Userinfo value in curl's output.
+const SUB_USERINFO_MARK = '__MV_SUB_USERINFO__:';
+
+// "upload=3227862256; download=49747199155; total=1073741822926258200; expire=1798437240"
+// -> {up, down, total, expire} (bytes / unix seconds), or null when nothing usable is in it.
+// Values past 2^53 lose their last digits as Numbers, which is irrelevant for a GB display.
+function parseSubUserinfo(header) {
+    if (!header || typeof header !== 'string' || header.length > 512) return null;
+    const f = {};
+    header.split(';').forEach(part => {
+        const i = part.indexOf('=');
+        if (i < 0) return;
+        const v = parseFloat(part.slice(i + 1).trim());
+        if (isFinite(v) && v >= 0) f[part.slice(0, i).trim().toLowerCase()] = v;
+    });
+    const up = f.upload || 0, down = f.download || 0;
+    const total = f.total || 0, expire = f.expire || 0;
+    if (!total && !expire && !up && !down) return null;
+    return { up, down, total, expire };
+}
+
+function _fmtBytesGB(n, nf) {
+    const GB = 1024 * 1024 * 1024;
+    if (n < GB) return nf.format(n / (1024 * 1024)) + ' MB';
+    if (n >= GB * 1024) return nf.format(n / (GB * 1024)) + ' TB';
+    return nf.format(n / GB) + ' GB';
+}
+
+// Usage bar + expiry line shown under a subscription's header.
+function _mkSubUsageRow(usage) {
+    const locale = currentLang === 'zh-tw' ? 'zh-TW' : currentLang;
+    const nf = new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    const used = (usage.up || 0) + (usage.down || 0);
+    const row = document.createElement('div');
+    row.className = 'sub-usage-row';
+    if (usage.total > 0) {
+        const pct = Math.min(100, used / usage.total * 100);
+        const bar = document.createElement('div');
+        bar.className = 'sub-usage-bar' + (pct >= 90 ? ' danger' : '');
+        const fill = document.createElement('div');
+        fill.className = 'sub-usage-fill';
+        fill.style.width = pct + '%';
+        const label = document.createElement('span');
+        label.textContent = `${_fmtBytesGB(used, nf)}/${_fmtBytesGB(usage.total, nf)}`;
+        bar.appendChild(fill);
+        bar.appendChild(label);
+        row.appendChild(bar);
+    } else {
+        const label = document.createElement('span');
+        label.className = 'sub-usage-text';
+        label.textContent = _fmtBytesGB(used, nf);
+        row.appendChild(label);
+    }
+    if (usage.expire > 0) {
+        const exp = document.createElement('small');
+        exp.className = 'sub-usage-expire' + (usage.expire * 1000 < Date.now() ? ' expired' : '');
+        const d = new Date(usage.expire * 1000);
+        const when = d.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' });
+        exp.textContent = t(usage.expire * 1000 < Date.now() ? 'sub_expired_at' : 'sub_valid_until', { date: when });
+        row.appendChild(exp);
+    }
+    return row;
 }
  
 function buildNodeKey(node) {
@@ -1436,6 +1522,7 @@ function renderProfiles() {
 
         header.appendChild(menuWrap);
         group.appendChild(header);
+        if (profiles[category].usage) group.appendChild(_mkSubUsageRow(profiles[category].usage));
 
         const listNode = document.createElement('div');
         listNode.className = 'nodes-list';
