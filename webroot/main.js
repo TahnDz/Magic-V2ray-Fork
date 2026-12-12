@@ -4176,6 +4176,8 @@ function _summarizeRoutingRule(rule) {
     if (rule.domain && rule.domain.trim()) parts.push(`domain: ${rule.domain.trim()}`);
     if (rule.ip && rule.ip.trim()) parts.push(`ip: ${rule.ip.trim()}`);
     if (rule.port && String(rule.port).trim()) parts.push(`port: ${String(rule.port).trim()}`);
+    if (rule.sourceIP && String(rule.sourceIP).trim()) parts.push(`sourceIP: ${String(rule.sourceIP).trim()}`);
+    if (rule.sourcePort && String(rule.sourcePort).trim()) parts.push(`sourcePort: ${String(rule.sourcePort).trim()}`);
     if (rule.protocol && rule.protocol.trim()) parts.push(`protocol: [${rule.protocol.trim()}]`);
     if (rule.network && rule.network.trim()) parts.push(`network: [${rule.network.trim()}]`);
     return parts.join('  ·  ') || t('rule_no_conditions');
@@ -4361,6 +4363,8 @@ function openAddRoutingRuleModal() {
     document.getElementById('rule-domain').value = '';
     document.getElementById('rule-ip').value = '';
     document.getElementById('rule-port').value = '';
+    document.getElementById('rule-source-ip').value = '';
+    document.getElementById('rule-source-port').value = '';
     document.getElementById('rule-protocol').value = '';
     document.getElementById('rule-network').value = '';
     _populateRuleOutboundSelect('proxy');
@@ -4378,6 +4382,8 @@ function editRoutingRule(index) {
     document.getElementById('rule-domain').value = rule.domain || '';
     document.getElementById('rule-ip').value = rule.ip || '';
     document.getElementById('rule-port').value = rule.port || '';
+    document.getElementById('rule-source-ip').value = rule.sourceIP || '';
+    document.getElementById('rule-source-port').value = rule.sourcePort || '';
     document.getElementById('rule-protocol').value = rule.protocol || '';
     document.getElementById('rule-network').value = rule.network || '';
     _populateRuleOutboundSelect(rule.outboundTag || 'proxy');
@@ -4393,9 +4399,11 @@ function saveRoutingRule() {
     const domain = document.getElementById('rule-domain').value.trim();
     const ip = document.getElementById('rule-ip').value.trim();
     const port = document.getElementById('rule-port').value.trim();
+    const sourceIP = document.getElementById('rule-source-ip').value.trim();
+    const sourcePort = document.getElementById('rule-source-port').value.trim();
     const protocol = document.getElementById('rule-protocol').value.trim();
 
-    if (!domain && !ip && !port && !protocol) {
+    if (!domain && !ip && !port && !sourceIP && !sourcePort && !protocol) {
         showToast(t('toast_rule_needs_condition'), 'error');
         return;
     }
@@ -4406,6 +4414,8 @@ function saveRoutingRule() {
         domain,
         ip,
         port,
+        sourceIP,
+        sourcePort,
         protocol,
         network: document.getElementById('rule-network').value,
         outboundTag: document.getElementById('rule-outbound').value,
@@ -4592,6 +4602,9 @@ function importRoutingRulesFromJson() {
         domain: _rtToCsv(raw.domain),
         ip: _rtToCsv(raw.ip),
         port: raw.port !== undefined && raw.port !== null ? String(raw.port) : '',
+        // Xray calls the source address list "source"; "sourceIP" is accepted too
+        sourceIP: _rtToCsv(raw.sourceIP !== undefined ? raw.sourceIP : raw.source),
+        sourcePort: raw.sourcePort !== undefined && raw.sourcePort !== null ? String(raw.sourcePort) : '',
         protocol: _rtToCsv(raw.protocol),
         network: raw.network || '',
         outboundTag: String(raw.outboundTag || 'proxy'),
@@ -4622,6 +4635,9 @@ function exportRoutingRulesToClipboard() {
         const ip = _rtSplitCsv(rule.ip);
         if (ip.length) obj.ip = ip;
         if (rule.port && String(rule.port).trim()) obj.port = String(rule.port).trim();
+        const sourceIP = _rtSplitCsv(rule.sourceIP);
+        if (sourceIP.length) obj.sourceIP = sourceIP;
+        if (rule.sourcePort && String(rule.sourcePort).trim()) obj.sourcePort = String(rule.sourcePort).trim();
         const protocol = _rtSplitCsv(rule.protocol);
         if (protocol.length) obj.protocol = protocol;
         if (rule.network && String(rule.network).trim()) obj.network = rule.network.trim();

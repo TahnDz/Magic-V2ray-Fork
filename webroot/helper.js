@@ -711,8 +711,9 @@ function convert_chain_uris_to_xray_json(hop1Uri, hop2Uri, optional_settings) {
 }
 
 // Converts the user-editable Routing Settings list (advSettings.routingRules)
-// into Xray "field" routing rule objects. Only domain/ip matching is supported
-// (no process/package name yet). Disabled rules are skipped entirely.
+// into Xray "field" routing rule objects: domain / ip / port / source (sourceIP) /
+// sourcePort / protocol / network (no process/package name yet). Disabled rules
+// are skipped entirely.
 //
 // outboundTag is either a built-in (proxy / direct / block) or the remark
 // (display name) of a saved node. Node remarks are resolved through
@@ -755,10 +756,14 @@ function _buildCustomRoutingRules(routingRules, nodeTagByRemark, balancerTagById
             const domain = splitCsv(r.domain);
             const ip = splitCsv(r.ip);
             const protocol = splitCsv(r.protocol);
+            const sourceIP = splitCsv(r.sourceIP);
 
             if (domain.length) rule.domain = domain;
             if (ip.length) rule.ip = ip;
             if (r.port && String(r.port).trim()) rule.port = String(r.port).trim();
+            // Where the connection comes from (Xray: "source" = IPs / CIDRs, "sourcePort" = port or range).
+            if (sourceIP.length) rule.source = sourceIP;
+            if (r.sourcePort && String(r.sourcePort).trim()) rule.sourcePort = String(r.sourcePort).trim();
             if (r.network && String(r.network).trim()) rule.network = String(r.network).trim();
             if (protocol.length) rule.protocol = protocol;
             if (balancerTag) rule.balancerTag = balancerTag;
@@ -769,7 +774,7 @@ function _buildCustomRoutingRules(routingRules, nodeTagByRemark, balancerTagById
         .filter(Boolean)
         // A rule with no matching conditions at all would be a no-op (or worse,
         // an accidental catch-all) — drop it defensively.
-        .filter(rule => rule.domain || rule.ip || rule.port || rule.protocol);
+        .filter(rule => rule.domain || rule.ip || rule.port || rule.protocol || rule.source || rule.sourcePort);
 }
 
 // Builds the extra outbounds needed by routing rules whose outboundTag is a
