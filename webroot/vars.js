@@ -152,8 +152,10 @@ let advSettings = {
     // socks-test-in is routed to a `dns` outbound (tag dns-out) so Xray's own
     // DNS module answers it, instead of forwarding the raw packets to
     // proxy/direct. Xray's upstream DNS queries then follow dnsViaProxy.
-    // Default OFF; settings saved by older versions have no value (treated as off).
-    hijackDns: false,
+    // Default ON for new installs (prevents DNS leaks). Settings saved by older
+    // versions without a value are still treated as off, so an existing
+    // install never flips.
+    hijackDns: true,
     // Xray dns.* engine options (Traffic Settings > DNS Engine Options).
     // Built into the config by buildDnsEngineOptions() in helper.js.
     dnsDisableCache: false,
@@ -161,7 +163,7 @@ let advSettings = {
     dnsServeExpiredTTL: 0,
     dnsDisableFallback: false,
     dnsDisableFallbackIfMatch: false,
-    dnsParallelQuery: true, // speed up DNS (Xray's own default is false)
+    dnsParallelQuery: false, // Xray's own default; settings saved without a value keep the old ON
     dnsUseSystemHosts: false,
     localDns: false,
     fakeDnsLocal: false,
