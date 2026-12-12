@@ -950,6 +950,32 @@ function _buildPolicyGroupOutbounds(settings) {
     return result;
 }
 
+// XDRIVE (Xray-core streamSettings.xdriveSettings). Share-link params:
+// service, folder (=remoteFolder), secrets (comma-separated; Google Drive:
+// ClientID,ClientSecret,RefreshToken), extra (raw XDriveObject JSON, merged
+// on top: s3 / template / xmux / eagerWindowMs ...).
+function _buildXdriveSettings(p) {
+    const xs = {
+        service: p.get('service') || 'google-drive',
+        remoteFolder: p.get('folder') || '',
+        secrets: (p.get('secrets') || '').split(',').map(s => s.trim()).filter(Boolean)
+    };
+    const extra = p.get('extra');
+    if (extra) { try { Object.assign(xs, JSON.parse(extra)); } catch (e) {} }
+    return xs;
+}
+
+// Mux.Cool only exists on the server side of these protocols (Xray / V2Ray
+// servers). XTLS Vision flows are left alone: the server breaks a Mux
+// connection that carries TCP for them.
+const MUX_PROTOCOLS = ["vmess", "vless", "trojan", "shadowsocks"];
+function _outboundSupportsMux(o) {
+    if (!o || !MUX_PROTOCOLS.includes(o.protocol)) return false;
+    const vn = o.settings && o.settings.vnext && o.settings.vnext[0];
+    const user = vn && vn.users && vn.users[0];
+    return !(user && typeof user.flow === 'string' && /vision/i.test(user.flow));
+}
+
 // Hysteria2 bandwidth hint -> Xray quicParams.brutalUp/brutalDown string.
 // Xray reads "<number>[unit]" with k/m/g/t (bits per second) and refuses the
 // whole config for an unknown unit or for less than 65536 bytes/s, so a value
@@ -1381,6 +1407,11 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     multiMode: p.get('mode') === 'multi',
                     ...(p.get('authority') ? { authority: p.get('authority') } : {})
                 };
+            } else if (net === 'xdrive') {
+                // XDRIVE only works with VLESS (+ encryption) and mux; Xray
+                // refuses to start otherwise.
+                if (proto !== 'vless') throw new Error('xdrive transport requires VLESS');
+                outbound.streamSettings.xdriveSettings = _buildXdriveSettings(p);
             }
         }
         else if (uri.startsWith('ss://') || uri.startsWith('shadowsocks://')) {
@@ -1881,8 +1912,19 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         _mergeFinalMask(outbound.streamSettings, _extractFinalMaskFromUri(uri));
     }
 
-    if (settings.mux && !isDirectOnly && outbound.protocol !== 'masque') {
-        outbound.streamSettings.mux = {
+    // Mux is an outbound-level object in Xray ("mux" next to "streamSettings");
+    // inside streamSettings it was silently ignored.
+    // XDRIVE: mux is mandatory (each mux connection = one XDRIVE session).
+    // Xray-core refuses to start an xdrive client without outbound-level mux.
+    if (outbound.streamSettings && outbound.streamSettings.network === 'xdrive' && !isDirectOnly) {
+        outbound.mux = {
+            enabled: true,
+            concurrency: parseInt(settings.mux_connections) || 8,
+            xudpConcurrency: 8,
+            xudpProxyUDP443: "reject"
+        };
+    } else if (settings.mux && !isDirectOnly && _outboundSupportsMux(outbound)) {
+        outbound.mux = {
             enabled: true,
             concurrency: parseInt(settings.mux_connections) || 8
         };
@@ -2378,6 +2420,14 @@ function convert_outbound_to_uri(outbound) {
                 q.serviceName = gs.serviceName || '';
                 if (gs.multiMode) q.mode = 'multi';
                 if (gs.authority) q.authority = gs.authority;
+            } else if (net === 'xdrive') {
+                const xd = ss.xdriveSettings || {};
+                q.service = xd.service || 'google-drive';
+                if (xd.remoteFolder) q.folder = xd.remoteFolder;
+                if (Array.isArray(xd.secrets) && xd.secrets.length) q.secrets = xd.secrets.join(',');
+                const xrest = Object.assign({}, xd);
+                delete xrest.service; delete xrest.remoteFolder; delete xrest.secrets;
+                if (Object.keys(xrest).length) q.extra = JSON.stringify(xrest);
             } else if (net === 'kcp' || net === 'mkcp') {
                 const ks = ss.kcpSettings || {};
                 q.headerType = (ks.header || {}).type || 'none';
