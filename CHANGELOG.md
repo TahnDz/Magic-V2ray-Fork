@@ -1,3 +1,72 @@
+# Magic V2Ray v1.29.0 Release Notes
+
+Trigger rules can now run a specific configuration on a specific network,
+and the trigger no longer floods the device with processes while networks
+change. The WebUI is redrawn as a server list.
+
+## Trigger rules per configuration
+
+- The passive trigger is an ordered list of rules. Each rule matches Wi-Fi
+  (optionally by SSID), a mobile SIM, or any network, and either runs a
+  chosen configuration (a node, Direct Routing or the Dashboard selection)
+  or keeps the engine stopped. The first matching rule wins; with no match
+  the engine stays stopped.
+- Each rule's Xray config is generated ahead of time, so switching networks
+  swaps configurations without waiting for the WebUI.
+- Every node row has a trigger button that opens or creates the rule for
+  that node. The status chip names the rule and configuration that run.
+- Network settings show the active network, the matching rule and the
+  running rule.
+- Settings from v1.28.x are migrated to a single rule.
+
+## Trigger stability
+
+- The proxy server check no longer blocks the control loop for up to 60 s,
+  which made Stop and Save time out. ICMP-filtered servers start anyway.
+- One `dumpsys connectivity` snapshot per network event instead of four to
+  six, and reconciles only when the default network actually changes.
+- Wi-Fi/mobile handovers settle for 3 s behind a single timer instead of
+  starting and stopping the engine on every route event.
+- The latency monitor is reused instead of respawned, and skips its HTTP
+  probe while the engine is stopped.
+- Stop pauses the trigger until Start or Save. Turning the trigger off no
+  longer kills a running manual session.
+- Start always starts the engine (`proxy_control.sh force_start`).
+- The trigger waits for the boot sequence before its first start.
+
+## WebUI
+
+- Server-list rows: selection bar, name over protocol and address, latency
+  column, trigger and edit buttons, menu for the rest.
+- Graphite palette with one accent, line icons instead of emoji,
+  sentence-case labels, no looping animation.
+- Refreshing a subscription keeps node ids, so the selection and trigger
+  rules survive it. Moving or renaming keeps rule targets.
+
+## From upstream
+
+- FakeDNS disabled for direct-only nodes; FakeDNS pool moved to
+  198.19.0.0/16.
+- Happy Eyeballs on freedom outbounds, 30 s WebSocket heartbeat.
+- Multi-hop proxy chains (2 to 16 hops; old two-hop links still load).
+- Source IP and port routing rules.
+- Hysteria2 obfuscation, bandwidth and port hopping through finalmask;
+  XDRIVE transport for VLESS; MASQUE and `fm` share-link handling synced
+  with v2rayNG; more ALPN and fingerprint presets.
+- Mux is written at the outbound level, where Xray reads it, so the mux
+  setting now takes effect.
+- Subscription quota and expiry from `Subscription-Userinfo`.
+- New DoH defaults, parallel DNS queries off and DNS hijack on for new
+  installs; legacy gateway resolvers removed. Existing settings are kept.
+- Large hosts files are written in chunks; plaintext Trojan nodes warn
+  before connecting; the global pinned certificate setting is removed.
+
+## Updates
+
+This fork no longer points at the upstream update channel, so the module
+manager will not offer the upstream build. Update from this repository's
+releases.
+
 # Magic V2Ray v1.28.3 Release Notes
 
 An urgent core security update alongside targeted routing and control fixes.

@@ -9,7 +9,7 @@
 #
 #   ./build.sh                    -> per-arch zips + a universal zip
 #   ./build.sh arm64              -> just arm64-v8a
-#   ./build.sh universal          -> just the combined zip (for update.json fallback)
+#   ./build.sh universal          -> just the combined zip
 #   ./build.sh --update-xray      -> force re-download of xray even if cached
 #   ./build.sh --update-helper     -> force re-download of xhuskydg_helper even if cached
 #   ./build.sh arm64 --update-xray -> combine with a target
@@ -164,5 +164,4 @@ echo
 echo "Built into $OUT/:"
 ls -la "$OUT"
 echo
-echo "Reminder: point update.json's zipUrl at the universal zip unless you"
-echo "publish per-arch update manifests — the module manager cannot pick."
+echo "This fork ships no update.json: users update from GitHub releases."

@@ -131,10 +131,14 @@ jobs:
           done
           exit $fail
 
-      - name: updateJson must be https
+      - name: no upstream update channel
+        # This fork does not publish update.json; an updateJson line would
+        # offer users the upstream build instead.
         run: |
-          grep -q '^updateJson=https://' module.prop \
-            || { echo "::error::updateJson must use https"; exit 1; }
+          if grep -q '^updateJson=' module.prop; then
+            echo "::error::module.prop must not declare updateJson"
+            exit 1
+          fi
 
   build:
     name: Build & Upload Module Zips
