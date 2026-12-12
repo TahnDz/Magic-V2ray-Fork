@@ -3683,7 +3683,6 @@ function bindSettingsToFormView() {
     document.getElementById('set-dnsviaproxy').checked = advSettings.dnsViaProxy !== false;
     // Default ON: settings saved by older versions have no value.
     document.getElementById('set-hijackdns').checked = advSettings.hijackDns === true;
-    document.getElementById('set-pinned-cert').value = advSettings.pinnedPeerCertSha256 || "";
 
     // DNS engine options
     document.getElementById('set-dns-disablecache').checked = advSettings.dnsDisableCache === true;
@@ -3746,7 +3745,6 @@ function saveAdvancedSettingsForm(isLangOnly = false) {    advSettings.loglevel 
     }
     advSettings.dnsViaProxy = document.getElementById('set-dnsviaproxy').checked;
     advSettings.hijackDns = document.getElementById('set-hijackdns').checked;
-    advSettings.pinnedPeerCertSha256 = document.getElementById('set-pinned-cert').value.trim();
 
     // DNS engine options
     advSettings.dnsDisableCache = document.getElementById('set-dns-disablecache').checked;

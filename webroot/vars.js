@@ -146,7 +146,6 @@ let advSettings = {
     fragment_length: "50-100",
     fragment_interval: "10-20",
     mtu: 1350,
-    pinnedPeerCertSha256: "",
     dnsViaProxy: true,
     // Hijack DNS (Traffic Settings). When true, port-53 traffic from tun-in /
     // socks-test-in is routed to a `dns` outbound (tag dns-out) so Xray's own
@@ -334,7 +333,7 @@ const LAN_BYPASS_CIDRS = [
 // professional mode and the UI language are deliberately not listed.
 const TRAFFIC_SETTING_KEYS = [
     "loglevel", "sniffing", "routeOnly", "queryStrategy",
-    "dnsViaProxy", "hijackDns", "pinnedPeerCertSha256",
+    "dnsViaProxy", "hijackDns",
     "mux", "mux_connections",
     "fragment", "fragment_packets", "fragment_length", "fragment_interval",
     "mtu",
