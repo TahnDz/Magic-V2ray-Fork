@@ -515,6 +515,25 @@ function isPlainVlessUri(uri) {
     }
 }
 
+// True for a trojan:// URI (or a chain:// with a trojan hop) without TLS.
+// Trojan has no encryption of its own, so such a node sends everything in
+// plaintext. Used by the UI to warn before connecting. (Official Xray-core
+// only accepts plaintext Trojan towards a private / loopback address.)
+function isPlainTrojanUri(uri) {
+    uri = String(uri || '').trim();
+    try {
+        if (/^chain:\/\//i.test(uri)) {
+            const q = new URL(uri.replace(/^chain:\/\//i, 'https://')).searchParams;
+            return isPlainTrojanUri(q.get('hop1') || '') || isPlainTrojanUri(q.get('hop2') || '');
+        }
+        if (!/^trojan:\/\//i.test(uri)) return false;
+        const q = new URL(normalizeUriIPv6Host(uri).replace(/^trojan:\/\//i, 'https://')).searchParams;
+        return (q.get('security') || 'none') === 'none';
+    } catch (e) {
+        return false;
+    }
+}
+
 // Rewrites every plaintext VLESS outbound in `cfg` (mutates and returns it).
 // Adds: one dokodemo-door inbound per distinct (destination, egress), a
 // dedicated freedom outbound when the original outbound dialed through

@@ -1287,11 +1287,15 @@ async function selectNode(category, id) {
         return;
     }
 
-    // Plaintext VLESS (no TLS/REALITY, no VLESS Encryption): swap the usual
-    // confirmation for an explicit warning, so it is a deliberate choice.
+    // Plaintext VLESS (no TLS/REALITY, no VLESS Encryption) or plaintext Trojan
+    // (no TLS): swap the usual confirmation for an explicit warning, so it is a
+    // deliberate choice. A chain with both kinds of hop shows both warnings.
     const nodeName = node.name || node.address || id;
-    const confirmed = isPlainVlessUri(node.rawUri)
-        ? await showConfirm(t('warn_plain_vless', { name: nodeName }), { okText: t('warn_plain_vless_ok') })
+    const plainWarnings = [];
+    if (isPlainVlessUri(node.rawUri)) plainWarnings.push(t('warn_plain_vless', { name: nodeName }));
+    if (isPlainTrojanUri(node.rawUri)) plainWarnings.push(t('warn_plain_trojan', { name: nodeName }));
+    const confirmed = plainWarnings.length
+        ? await showConfirm(plainWarnings.join('\n\n'), { okText: t('warn_plain_vless_ok') })
         : await showConfirm(t('confirm_connect_node', { name: nodeName }));
     if (!confirmed) return;
 
