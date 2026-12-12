@@ -76,14 +76,24 @@ const LOG_DIR = `${STUB_DIR}/logs`;
 // loop exits on its own once this stops being updated, so closing the WebUI
 // can no longer leave a per-second curl running until reboot.
 const LATENCY_HB_FILE = `${STUB_DIR}/run/latency.hb`;
+// Trigger rules compiled for service.sh, the per-rule configs, and what the
+// running engine was launched with ("rule|networkMode|config path").
+const TRIGGER_RULES_FILE = `${DATADIR}/trigger_rules.list`;
+const TRIGGER_CONFIG_DIR = `${DATADIR}/trigger_configs`;
+const ENGINE_TARGET_FILE = `${STUB_DIR}/run/engine_target`;
+const TRIGGER_MAX_RULES = 32;
 // Logging pipe control
 const LOG_CTRL = `${LOG_DIR}/control.pipe`;
  
 let profiles = {};
+// Passive trigger. Each rule: { id, enabled, name, networkMode (0 any /
+// 1 Wi-Fi-Ethernet / 2 mobile), mobileDataSubId ("auto" | subId), wifiSsids
+// (array, empty = any), action ("start" | "stop"), target ("current" =
+// Dashboard selection | "direct" | "node"), node: { category, id, name } }.
+// First matching enabled rule wins; see compileTriggerRules() in main.js.
 let triggerSettings = {
     enabled: false,
-    networkMode: 0,
-    mobileDataSubId: "auto"
+    rules: []
 };
 // Raw text of CONFIG_JSON, kept in memory while professional mode is on so
 // the textarea has something to show without a re-read on every keystroke.

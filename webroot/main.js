@@ -172,6 +172,7 @@ function saveProfiles() {
     // writeFileB64 already encodes the payload. Passing a pre-encoded value
     // here made profiles survive only as a second layer of base64.
     writeFileB64(PROFILES_FILE, JSON.stringify(profiles));
+    scheduleTriggerConfigSync();
 }
 
 function saveActiveConfig() {
@@ -217,12 +218,12 @@ function resolveXrayConfigChecked(rawUri) {
 // engine only if it is already running. Used by every "settings changed"
 // path so the write/validate/restart sequence exists in exactly one place.
 function applyActiveConfig(options = {}) {
-    const { force = false, onDone } = options;
+    const { force = false, start = false, onDone } = options;
     // Professional mode owns config.json outright — never regenerate it from
     // the selected node, or a settings save would silently wipe the hand
-    // written config.
+    // written config. Trigger rules then run it too (no per-rule configs).
     if (advSettings.proMode) {
-        writeProConfigAndReload(customConfigText, options);
+        syncTriggerConfigs(() => writeProConfigAndReload(customConfigText, options));
         return;
     }
     // No node selected === the built-in "no proxy" node, which is always
@@ -250,8 +251,16 @@ function applyActiveConfig(options = {}) {
     showLoading(t("toast_reload_xray"));
 
     writeFileB64(CONFIG_JSON, res.config, () => {
+        // Per-rule trigger configs are generated from the same settings, so
+        // they are refreshed before the engine reloads.
+        syncTriggerConfigs((triggerRes) => {
+        if (triggerRes && triggerRes.errors && triggerRes.errors.length) {
+            showToast(t('toast_trigger_config_fallback', { rules: triggerRes.errors.join(', ') }), 'info');
+        }
         if (force) {
-            execShell(`sh ${MODDIR}/proxy_control.sh restart`, () => {
+            // `restart` keeps a stopped engine stopped (settings saves);
+            // the Dashboard Start button always starts it.
+            execShell(`sh ${MODDIR}/proxy_control.sh ${start ? 'force_start' : 'restart'}`, () => {
                 hideLoading();
                 if (onDone) onDone(true);
             });
@@ -270,6 +279,7 @@ function applyActiveConfig(options = {}) {
                 hideLoading();
             }
             if (onDone) onDone(true);
+        });
         });
     });
 }
@@ -402,7 +412,7 @@ async function loadCustomConfigTemplate() {
 // Writes `text` straight to config.json and reloads/restarts the engine the
 // same way applyActiveConfig() does for generated configs.
 function writeProConfigAndReload(text, options = {}) {
-    const { force = false, onDone } = options;
+    const { force = false, start = false, onDone } = options;
     const res = validateCustomConfig(text);
     if (!res.ok) {
         showToast(t('toast_pro_invalid', { reason: res.error }), 'error');
@@ -412,7 +422,7 @@ function writeProConfigAndReload(text, options = {}) {
     showLoading(t("toast_reload_xray"));
     writeFileB64(CONFIG_JSON, res.config, () => {
         if (force) {
-            execShell(`sh ${MODDIR}/proxy_control.sh restart`, () => {
+            execShell(`sh ${MODDIR}/proxy_control.sh ${start ? 'force_start' : 'restart'}`, () => {
                 hideLoading();
                 if (onDone) onDone(true);
             });
@@ -536,24 +546,16 @@ function loadState(callback) {
                     }
                 }
                 execShell(`cat '${TRIGGER_FILE}' 2>/dev/null || echo ''`, (triggerRaw) => {
-                    const parsedTrigger = parseStoredJson(triggerRaw, null);
-                    const legacyMode = sanitizeNetworkMode(advSettings.networkMode, 0);
-                    const legacySubId = sanitizeMobileDataSubId(advSettings.mobileDataSubId);
-                    if (parsedTrigger && typeof parsedTrigger === 'object' && !Array.isArray(parsedTrigger)) {
-                        triggerSettings = {
-                            enabled: parsedTrigger.enabled === true,
-                            networkMode: sanitizeNetworkMode(parsedTrigger.networkMode, legacyMode),
-                            mobileDataSubId: sanitizeMobileDataSubId(parsedTrigger.mobileDataSubId || legacySubId)
-                        };
-                    } else {
-                        // Migrate the old fields into the standalone trigger
-                        // model on the next Network-tab save.
-                        triggerSettings = {
-                            enabled: advSettings.triggerEnabled === true || legacyMode !== 0,
-                            networkMode: legacyMode,
-                            mobileDataSubId: legacySubId
-                        };
-                    }
+                    triggerSettings = normalizeTriggerSettings(parseStoredJson(triggerRaw, null), advSettings);
+                    // Hashes of the per-rule configs already on disk, so the
+                    // first save of this session does not rewrite them all
+                    // (and reload a running engine) for nothing.
+                    execShell(`cat ${shQuote(TRIGGER_RULES_FILE)} 2>/dev/null || true`, (rulesRaw) => {
+                        _triggerConfigHashes = {};
+                        (rulesRaw || '').split('\n').forEach(line => {
+                            const f = line.trim().split('|');
+                            if (f.length >= 7 && f[5] && f[5] !== '-' && f[6]) _triggerConfigHashes[f[0]] = f[6];
+                        });
                     execShell(`cat '${CONFIG_JSON}' 2>/dev/null || echo ''`, (configRaw) => {
                         customConfigText = (configRaw || '').trim();
                         execShell(`cat '${HOSTS_FILE}' 2>/dev/null || echo ''`, (hostsRaw) => {
@@ -563,6 +565,7 @@ function loadState(callback) {
                                 if (callback) callback();
                             });
                         });
+                    });
                     });
                 });
             });
@@ -620,21 +623,44 @@ function _clearStatusIp() {
     el.classList.remove('error');
 }
 
+function _statusWord(s) {
+    const key = { running: 'status_running', stopped: 'status_stopped', crashed: 'status_crashed' }[s];
+    return key ? t(key) : s;
+}
+
+// Label for the engine target ("rule|networkMode|config path"): the trigger
+// rule and the configuration it runs, or the Dashboard selection.
+function _engineTargetLabel(raw) {
+    const ruleId = (raw || '').trim().split('|')[0];
+    if (!ruleId) return getActiveNodeLabel();
+    const index = triggerSettings.rules.findIndex(r => r.id === ruleId);
+    if (index < 0) return getActiveNodeLabel();
+    const rule = triggerSettings.rules[index];
+    const target = rule.target === 'current' ? getActiveNodeLabel() : _triggerTargetLabel(rule);
+    return `${_triggerRuleTitle(rule, index)} → ${target}`;
+}
+
 function updateStatusDisplay() {
     execShell(`sh ${MODDIR}/proxy_control.sh status`, (status, stderr, errno) => {
         const badge = document.getElementById('service-status');
-        const s = status || 'stopped';
-        _setStatusBadge(
-            t('status_prefix') + s.toUpperCase(),
-            errno === 0 ? getActiveNodeLabel() : ''
-        );
-        badge.className = `status-badge ${errno === 0 ? 'active' : 'inactive'}`;
+        const s = (status || 'stopped').trim();
+        const paint = (label) => {
+            _setStatusBadge(t('status_prefix') + _statusWord(s), label);
+            badge.className = `status-badge ${errno === 0 ? 'active' : 'inactive'}`;
+        };
         // A previously fetched IP may no longer be valid after a
         // start/stop/node switch.
         _clearStatusIp();
         if (errno == 2) {
             showToast(t('toast_xray_core_crash'), "error");
         }
+        if (errno !== 0) {
+            paint(triggerSettings.enabled ? t('status_trigger_waiting') : '');
+            return;
+        }
+        execShell(`cat ${shQuote(ENGINE_TARGET_FILE)} 2>/dev/null || true`, (target) => {
+            paint(_engineTargetLabel(target));
+        });
     });
 }
 
@@ -690,7 +716,7 @@ function _markStatusPending() {
 // interpolated straight into the command.
 const PROXY_CONTROL_ACTIONS = [
     'start', 'stop', 'restart', 'reload', 'status', 'reapply',
-    'arm_trigger', 'disarm_trigger',
+    'force_start', 'arm_trigger', 'disarm_trigger', 'trigger_apply', 'trigger_sync', 'trigger_info',
     'start_monitor_latency', 'stop_monitor_latency', 'reset_mobile_network',
     'gateway_start', 'gateway_stop', 'gateway_status'
 ];
@@ -714,6 +740,7 @@ async function toggleService(action) {
         execShell(`sh ${MODDIR}/proxy_control.sh reapply`, () => {
             applyActiveConfig({
                 force: true,
+                start: true,
                 onDone: (ok) => { if (ok) _markStatusPending(); }
             });
         });
@@ -860,7 +887,15 @@ function parseAndAppendNodes(category, xrayConfigs, url = null, isReload = false
         return showToast(t('toast_no_configs_extracted'), "error");
     }
 
+    // Ids of the nodes being replaced, by content key. A refresh used to hand
+    // every node a fresh random id, which silently dropped the Dashboard
+    // selection and every trigger rule pointing into the subscription.
+    const previousIds = new Map();
     if (isReload && profiles[category]) {
+        (profiles[category].nodes || []).forEach(n => {
+            const key = buildNodeKey(n);
+            if (!previousIds.has(key)) previousIds.set(key, n.id);
+        });
         profiles[category].nodes = [];
     }
 
@@ -878,6 +913,8 @@ function parseAndAppendNodes(category, xrayConfigs, url = null, isReload = false
     xrayConfigs.forEach(line => {
         const parsedNode = parseProxyUri(line);
         if (parsedNode) {
+            const prevId = previousIds.get(buildNodeKey(parsedNode));
+            if (prevId && !profiles[category].nodes.some(n => n.id === prevId)) parsedNode.id = prevId;
             const duplicate = shouldDedup && existingKeys.has(buildNodeKey(parsedNode));
             if (!duplicate) {
                 profiles[category].nodes.push(parsedNode);
@@ -1315,7 +1352,6 @@ function _mkDirectNodeItem() {
 
     const info = document.createElement('div');
     info.className = 'config-info';
-    info.style.cssText = "flex: 1; display: flex; flex-direction: column;";
 
     const nameEl = document.createElement('div');
     nameEl.className = 'config-name';
@@ -1332,13 +1368,56 @@ function _mkDirectNodeItem() {
 
     const actions = document.createElement('div');
     actions.className = 'node-actions-container';
-    if (isSelected) {
-        const pin = document.createElement('span');
-        pin.textContent = '📌';
-        actions.appendChild(pin);
-    }
+    const directRules = triggerSettings.rules.filter(r => r.enabled && r.action === 'start' && r.target === 'direct');
+    actions.appendChild(_mkNodeIconButton('zap',
+        directRules.length ? t('node_trigger_has_rules', { count: directRules.length }) : t('node_trigger_add'),
+        () => {
+            if (directRules.length) {
+                openTriggerRuleModal(triggerSettings.rules.indexOf(directRules[0]));
+            } else {
+                openTriggerRuleModal(-1);
+                // Preset the target to the built-in direct node.
+                const sel = document.getElementById('trigger-rule-target');
+                if (sel) sel.value = '1';
+            }
+        },
+        directRules.length ? 'has-trigger' : ''));
     item.appendChild(actions);
     return item;
+}
+
+// Line icons (lucide paths), one size and stroke everywhere in the lists.
+const _ICON_PATHS = {
+    zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
+    pencil: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
+    more: '<circle cx="12" cy="12" r="1"/><circle cx="12" cy="5" r="1"/><circle cx="12" cy="19" r="1"/>',
+    chevron: '<path d="m9 18 6-6-6-6"/>'
+};
+
+function _iconSvg(name, size = 18) {
+    return `<svg class="ui-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${_ICON_PATHS[name] || ''}</svg>`;
+}
+
+function _mkNodeIconButton(icon, title, handler, extraClass = '') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `node-icon-btn${extraClass ? ' ' + extraClass : ''}`;
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    btn.innerHTML = _iconSvg(icon);
+    btn.addEventListener('click', (e) => { e.stopPropagation(); handler(e); });
+    return btn;
+}
+
+// Trigger button on a node row: edit the first rule that runs this node, or start a new
+// rule preset to it.
+function openNodeTrigger(category, node) {
+    const rules = triggerRulesForNode(category, node.id);
+    if (rules.length) {
+        openTriggerRuleModal(triggerSettings.rules.indexOf(rules[0]));
+        return;
+    }
+    openTriggerRuleModal(-1, { category, id: node.id, name: node.name || node.address || node.id });
 }
 
 function renderProfiles() {
@@ -1362,22 +1441,31 @@ function renderProfiles() {
 
         const header = document.createElement('div');
         header.className = 'category-header';
-        header.style.cssText = "position: relative; display: flex; justify-content: space-between; align-items: center;";
 
-        const title = document.createElement('strong');
-        title.textContent = `${category} (${profiles[category].nodes.length})`;
+        header.classList.toggle('expanded', isExpanded);
+        header.addEventListener('click', (e) => toggleCategoryExpand(e, category));
+
+        const title = document.createElement('div');
+        title.className = 'category-title';
+        const chevron = document.createElement('span');
+        chevron.className = 'category-chevron';
+        chevron.innerHTML = _iconSvg('chevron', 16);
+        const titleName = document.createElement('span');
+        titleName.className = 'category-name';
+        titleName.textContent = category;
+        const titleCount = document.createElement('span');
+        titleCount.className = 'category-count';
+        titleCount.textContent = String(profiles[category].nodes.length);
+        title.append(chevron, titleName, titleCount);
         header.appendChild(title);
 
         const menuWrap = document.createElement('div');
         menuWrap.className = 'category-menu-container';
-        menuWrap.style.cssText = "display: flex; align-items: center; gap: 8px;";
+        menuWrap.addEventListener('click', (e) => e.stopPropagation());
 
-        const expandBtn = _mkButton(isExpanded ? "▽" : "▷", 'btn-menu-trigger',
-            (e) => toggleCategoryExpand(e, category));
-        expandBtn.style.cssText = "font-weight: bold; width: 28px;";
-        menuWrap.appendChild(expandBtn);
-
-        const kebab = _mkButton("⋮", 'btn-menu-trigger', function (e) { toggleCategoryMenu(e, this); });
+        const kebab = _mkButton('', 'btn-menu-trigger', function (e) { toggleCategoryMenu(e, this); });
+        kebab.innerHTML = _iconSvg('more');
+        kebab.title = t('menu_more');
         menuWrap.appendChild(kebab);
 
         const dropdown = document.createElement('div');
@@ -1425,18 +1513,17 @@ function renderProfiles() {
                     const hop2Uri = u.searchParams.get('hop2') || '';
                     const proto1 = hop1Uri.split('://')[0].toUpperCase();
                     const proto2 = hop2Uri.split('://')[0].toUpperCase();
-                    metaLine = `⛓ CHAIN: ${proto1} → ${proto2}`;
+                    metaLine = `${t('node_meta_chain')} · ${proto1} → ${proto2}`;
                 } catch(e) {
-                    metaLine = '⛓ CHAIN';
+                    metaLine = t('node_meta_chain');
                 }
             } else {
                 // Assigned via textContent below, so no manual escaping here.
-                metaLine = `${(node.protocol || '').toUpperCase()} | ${bracketIPv6(node.address)}:${node.port}`;
+                metaLine = `${(node.protocol || '').toUpperCase()} · ${bracketIPv6(node.address)}:${node.port}`;
             }
 
             const info = document.createElement('div');
             info.className = 'config-info';
-            info.style.cssText = "flex: 1; display: flex; flex-direction: column;";
             const nameEl = document.createElement('div');
             nameEl.className = 'config-name';
             nameEl.textContent = node.name;
@@ -1450,24 +1537,32 @@ function renderProfiles() {
 
             const actions = document.createElement('div');
             actions.className = 'node-actions-container';
-            if (isSelected) {
-                const pin = document.createElement('span');
-                pin.textContent = '📌';
-                actions.appendChild(pin);
-            }
-
-            const nodeMenuWrap = document.createElement('div');
-            nodeMenuWrap.className = 'node-menu-container';
-            nodeMenuWrap.style.cssText = "display: flex; align-items: center; justify-content: flex-end; gap: 8px; position: relative;";
 
             const pingSpan = document.createElement('span');
             pingSpan.id = `ping-${category}-${node.id}`;
             pingSpan.className = 'ping-info';
-            pingSpan.style.cssText = "text-align: right; white-space: nowrap;";
-            if (!isGroup) nodeMenuWrap.appendChild(pingSpan);
+            if (!isGroup) actions.appendChild(pingSpan);
 
-            const nodeKebab = _mkButton("⋮", 'btn-menu-trigger', function (e) { toggleNodeMenu(e, this); });
-            nodeKebab.style.flexShrink = '0';
+            // Trigger: highlighted when an enabled rule runs this node.
+            const nodeRules = triggerRulesForNode(category, node.id);
+            const triggerBtn = _mkNodeIconButton('zap',
+                nodeRules.length ? t('node_trigger_has_rules', { count: nodeRules.length }) : t('node_trigger_add'),
+                () => openNodeTrigger(category, node),
+                nodeRules.length ? 'has-trigger' : '');
+            actions.appendChild(triggerBtn);
+
+            actions.appendChild(_mkNodeIconButton('pencil', t('menu_edit'), (e) => {
+                if (isGroup) { openPolicyGroupModal(node.id); return; }
+                return isChain ? openProxyChainEditModal(e, category, node.id)
+                               : openEditNodeModal(e, category, node.id);
+            }));
+
+            const nodeMenuWrap = document.createElement('div');
+            nodeMenuWrap.className = 'node-menu-container';
+
+            const nodeKebab = _mkButton('', 'btn-menu-trigger', function (e) { toggleNodeMenu(e, this); });
+            nodeKebab.innerHTML = _iconSvg('more');
+            nodeKebab.title = t('menu_more');
             nodeMenuWrap.appendChild(nodeKebab);
 
             const nodeDropdown = document.createElement('div');
@@ -2819,6 +2914,7 @@ function saveEditedNode() {
             profiles[currentEditingCategory].nodes.splice(nodeIdx, 1);
             profiles[destCat].nodes.push(nodeEntry);
             categoryExpandedState[destCat] = true;
+            retargetTriggerRules(currentEditingCategory, currentEditingNodeId, destCat, nodeEntry.id, nodeEntry.name);
             if (wasActive) {
                 activeConfig = `${destCat}:${nodeEntry.id}`;
                 saveActiveConfig();
@@ -2873,6 +2969,7 @@ function saveEditedSubscription() {
         profiles[newName] = { ...profiles[originalCat] };
         delete profiles[originalCat];
 
+        renameTriggerRuleCategory(originalCat, newName);
         // Update activeConfig if it referenced old category name
         if (activeConfig && activeConfig.startsWith(originalCat + ':')) {
             activeConfig = newName + ':' + activeConfig.split(':')[1];
@@ -3281,6 +3378,11 @@ function switchTab(tabId, evt) {
         renderRoutingRules();
     }
 
+    if (tabId === 'tab-network' && prevTabId !== 'tab-network') {
+        renderTriggerRules();
+        refreshTriggerInfo();
+    }
+
     // Interfaces come and go (Wi-Fi off, hotspot on), so re-list them each
     // time the Network tab is opened.
     if (tabId === 'tab-network' && prevTabId !== 'tab-network') {
@@ -3673,15 +3775,7 @@ function bindSettingsToFormView() {
     toggleSubSettingField('set-fragment', 'fragment-sub-fields');
 
     document.getElementById('set-mtu').value = advSettings.mtu || 1350;
-    const triggerEnabled = document.getElementById('set-trigger-enabled');
-    const triggerMode = document.getElementById('set-trigger-networkmode')
-        || document.getElementById('set-networkmode');
-    const triggerMobile = document.getElementById('set-trigger-mobile-data-subid')
-        || document.getElementById('set-mobile-data-subid');
-    if (triggerEnabled) triggerEnabled.checked = triggerSettings.enabled === true;
-    if (triggerMode) triggerMode.value = sanitizeNetworkMode(triggerSettings.networkMode, 0);
-    if (triggerMobile) refreshMobileDataSimOptions(triggerSettings.mobileDataSubId, triggerMobile.id);
-    syncTriggerFields();
+    bindTriggerSettingsToForm();
     refreshUpstreamIfaceOptions(advSettings.upstreamIface);
     document.getElementById('set-allowtether').checked = advSettings.allowTether !== false;
     document.getElementById('set-bypassvpn').checked = advSettings.bypassVpnService !== false;
@@ -3777,117 +3871,23 @@ function sanitizeNetworkMode(raw, fallback = 0) {
     return value === 0 || value === 1 || value === 2 ? value : fallback;
 }
 
-function triggerModeElement() {
-    return document.getElementById('set-trigger-networkmode')
-        || document.getElementById('set-networkmode');
-}
-
-function triggerMobileElement() {
-    return document.getElementById('set-trigger-mobile-data-subid')
-        || document.getElementById('set-mobile-data-subid');
-}
-
-function syncTriggerFields() {
-    const enabled = document.getElementById('set-trigger-enabled');
-    const panel = document.getElementById('trigger-sub-fields');
-    const mode = triggerModeElement();
-    const mobileRow = document.getElementById('trigger-mobile-sim-row');
-    if (panel) panel.style.display = !enabled || enabled.checked ? 'block' : 'none';
-    if (mobileRow) mobileRow.style.display = mode && mode.value === '2' ? '' : 'none';
-}
-
-function saveNetworkSettingsForm() {
-    const triggerEnabled = document.getElementById('set-trigger-enabled');
-    const mode = triggerModeElement();
-    const mobileSubId = triggerMobileElement();
-    const upstream = document.getElementById('set-upstreamiface');
-    const ipv6 = document.getElementById('set-enableipv6');
-    const ipv6Ula = document.getElementById('set-enableipv6ula');
-    const tether = document.getElementById('set-allowtether');
-    const bypassVpn = document.getElementById('set-bypassvpn');
-
-    // Keep values loaded from disk when a cached/older WebView is missing a
-    // field added by a newer HTML bundle. A missing element must not abort the
-    // save before writeFileB64() is reached, nor erase the stored setting.
-    if (triggerEnabled) triggerSettings.enabled = triggerEnabled.checked;
-    if (mode) triggerSettings.networkMode = sanitizeNetworkMode(mode.value, triggerSettings.networkMode);
-    if (mobileSubId) triggerSettings.mobileDataSubId = sanitizeMobileDataSubId(mobileSubId.value);
-    // Mirror the standalone trigger values for older service builds and old
-    // settings readers; the trigger file remains the authoritative copy.
-    advSettings.triggerEnabled = triggerSettings.enabled === true;
-    advSettings.networkMode = sanitizeNetworkMode(triggerSettings.networkMode, 0);
-    advSettings.mobileDataSubId = sanitizeMobileDataSubId(triggerSettings.mobileDataSubId);
-    if (upstream) advSettings.upstreamIface = sanitizeUpstreamIface(upstream.value);
-    if (ipv6) advSettings.enableIPv6 = ipv6.checked;
-    if (ipv6Ula) advSettings.enableIPv6ULA = ipv6Ula.checked;
-    if (tether) advSettings.allowTether = tether.checked;
-    if (bypassVpn) advSettings.bypassVpnService = bypassVpn.checked;
-    if (document.getElementById('lan-bypass-list')) {
-        advSettings.lanProxyCidrs = collectLanProxyCidrs();
-    }
-    delete advSettings.includeLan;
-
-    const triggerPayload = JSON.stringify({
-        enabled: triggerSettings.enabled === true,
-        networkMode: sanitizeNetworkMode(triggerSettings.networkMode, 0),
-        mobileDataSubId: sanitizeMobileDataSubId(triggerSettings.mobileDataSubId)
-    });
-    writeFileB64(TRIGGER_FILE, triggerPayload, (_output, triggerStderr, triggerErrno) => {
-        if (triggerErrno) {
-            console.error('[saveNetworkSettingsForm] trigger write failed', triggerStderr);
-            showToast(triggerStderr || t('toast_settings_save_failed'), 'error');
-            return;
-        }
-        writeFileB64(SETTINGS_FILE, JSON.stringify(advSettings), (_output, stderr, errno) => {
-        if (errno) {
-            console.error('[saveNetworkSettingsForm] settings write failed', stderr);
-            showToast(stderr || t('toast_settings_save_failed'), 'error');
-            return;
-        }
-        const finishSave = () => applyBypassIfaceForm((_output, bypassStderr, bypassErrno) => {
-            if (bypassErrno) {
-                console.error('[saveNetworkSettingsForm] bypass list write failed', bypassStderr);
-                showToast(bypassStderr || t('toast_settings_save_failed'), 'error');
-                return;
-            }
-            showToast(t('toast_settings_saved'), "success");
-            applyActiveConfig({ force: true });
-        });
-        if (triggerSettings.enabled) {
-            execShell(`sh ${MODDIR}/proxy_control.sh arm_trigger`, (_armOut, armErr, armErrno) => {
-                if (armErrno) {
-                    console.warn('[saveNetworkSettingsForm] trigger arm deferred', armErr);
-                }
-                finishSave();
-            });
-        } else {
-            execShell(`sh ${MODDIR}/proxy_control.sh disarm_trigger`, (_disarmOut, disarmErr, disarmErrno) => {
-                if (disarmErrno) {
-                    console.warn('[saveNetworkSettingsForm] trigger disarm deferred', disarmErr);
-                }
-                finishSave();
-            });
-        }
-        });
-    });
-}
-
 // ===== Mobile data SIM filter =====
-// This selects which subscription id is allowed to trigger Mobile Data Only.
-// It does not change Android's default data SIM; the system remains in charge
-// of telephony selection and the service simply ignores other rmnet links.
+// A trigger rule can be limited to one subscription id. It does not change
+// Android's default data SIM; the system remains in charge of telephony
+// selection and the service simply ignores other rmnet links.
 function sanitizeMobileDataSubId(raw) {
     const value = String(raw || '').trim().toLowerCase();
     return value === 'auto' || !value ? 'auto' : (/^\d{1,10}$/.test(value) ? value : 'auto');
 }
 
-function refreshMobileDataSimOptions(selected, elementId = 'set-trigger-mobile-data-subid') {
-    const select = document.getElementById(elementId)
-        || document.getElementById('set-trigger-mobile-data-subid')
-        || document.getElementById('set-mobile-data-subid');
-    if (!select) return;
+// subId -> "SIM n", filled by refreshMobileDataSimOptions() for rule summaries.
+const _simLabels = {};
+
+function refreshMobileDataSimOptions(selected, elementId = 'trigger-rule-subid') {
+    const select = document.getElementById(elementId);
     const want = sanitizeMobileDataSubId(selected);
     const build = (entries) => {
+        if (!select) return;
         select.innerHTML = '';
         const auto = document.createElement('option');
         auto.value = 'auto';
@@ -3918,9 +3918,725 @@ function refreshMobileDataSimOptions(selected, elementId = 'set-trigger-mobile-d
                 const m = line.trim().match(/^(\d+)\s+(\d+)$/);
                 return m ? { slot: m[1], subId: m[2] } : null;
             }).filter(Boolean);
+            entries.forEach(e => { _simLabels[e.subId] = `SIM ${Number(e.slot) + 1}`; });
             build(entries);
+            renderTriggerRules();
         }
     );
+}
+
+// ===== Passive trigger rules =====
+//
+// The rules live in TRIGGER_FILE (the model the UI edits) and are compiled
+// into TRIGGER_RULES_FILE for service.sh, one line per enabled rule:
+//   id|networkMode|subId|ssids|action|config|hash
+// A rule bound to a specific node (or to the built-in direct node) gets its
+// own generated Xray config in TRIGGER_CONFIG_DIR/<id>.json, so the service
+// can switch configurations by itself when the network changes, without the
+// WebUI being open. "current" rules run the Dashboard selection.
+
+let _triggerConfigHashes = {};   // rule id -> hash of its config on disk
+let _triggerEditingIndex = -1;
+let _triggerPersistTimer = null;
+let _triggerSyncTimer = null;
+let _triggerInfo = null;         // last `proxy_control.sh trigger_info` snapshot
+
+function _newTriggerRuleId() {
+    return 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+function _sanitizeSsidList(list) {
+    const raw = Array.isArray(list) ? list : String(list || '').split(',');
+    const out = [];
+    raw.forEach(v => {
+        const s = String(v == null ? '' : v).trim().slice(0, 64);
+        if (s && !out.includes(s) && out.length < 16) out.push(s);
+    });
+    return out;
+}
+
+function normalizeTriggerRule(raw) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    let target = ['current', 'direct', 'node'].includes(r.target) ? r.target : 'current';
+    let node = null;
+    if (target === 'node' && r.node && typeof r.node === 'object' && r.node.category && r.node.id) {
+        node = {
+            category: String(r.node.category),
+            id: String(r.node.id),
+            name: String(r.node.name || '').slice(0, 128)
+        };
+    }
+    if (target === 'node' && !node) target = 'current';
+    const id = /^[A-Za-z0-9_-]{1,40}$/.test(String(r.id || '')) ? String(r.id) : _newTriggerRuleId();
+    return {
+        id,
+        enabled: r.enabled !== false,
+        name: String(r.name || '').slice(0, 64),
+        networkMode: sanitizeNetworkMode(r.networkMode, 0),
+        mobileDataSubId: sanitizeMobileDataSubId(r.mobileDataSubId),
+        wifiSsids: _sanitizeSsidList(r.wifiSsids),
+        action: r.action === 'stop' ? 'stop' : 'start',
+        target,
+        node
+    };
+}
+
+// Accepts the current format, the single-trigger format of v1.28.x
+// ({enabled, networkMode, mobileDataSubId}) and, with no trigger file at all,
+// the even older fields inside the main settings.
+function normalizeTriggerSettings(parsed, settings) {
+    const legacyMode = sanitizeNetworkMode(settings && settings.networkMode, 0);
+    const legacySub = sanitizeMobileDataSubId(settings && settings.mobileDataSubId);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (Array.isArray(parsed.rules)) {
+            const seen = new Set();
+            const rules = parsed.rules.slice(0, TRIGGER_MAX_RULES).map(normalizeTriggerRule)
+                .filter(r => (seen.has(r.id) ? false : (seen.add(r.id), true)));
+            return { enabled: parsed.enabled === true, rules };
+        }
+        const mode = sanitizeNetworkMode(parsed.networkMode, legacyMode);
+        return {
+            enabled: parsed.enabled === true,
+            rules: [normalizeTriggerRule({
+                id: 'legacy',
+                networkMode: mode,
+                mobileDataSubId: parsed.mobileDataSubId || legacySub
+            })]
+        };
+    }
+    const enabled = (settings && settings.triggerEnabled === true) || legacyMode !== 0;
+    return {
+        enabled,
+        rules: enabled
+            ? [normalizeTriggerRule({ id: 'legacy', networkMode: legacyMode, mobileDataSubId: legacySub })]
+            : []
+    };
+}
+
+// Finds the node a rule points at: by id first, then by name inside the same
+// category (subscription refreshes used to hand out fresh ids).
+function _resolveTriggerNode(rule) {
+    if (!rule || !rule.node) return null;
+    const nodes = profiles[rule.node.category]?.nodes || [];
+    let node = nodes.find(n => n.id === rule.node.id);
+    if (!node && rule.node.name) {
+        node = nodes.find(n => (n.name || n.address) === rule.node.name);
+    }
+    return node || null;
+}
+
+function _triggerTargetLabel(rule) {
+    if (rule.action === 'stop') return t('trigger_action_stop_short');
+    if (advSettings.proMode) return t('status_node_pro');
+    if (rule.target === 'direct') return t('builtin_direct_name');
+    if (rule.target === 'node') {
+        const node = _resolveTriggerNode(rule);
+        return node ? (node.name || node.address) : t('trigger_node_missing', { name: rule.node?.name || '?' });
+    }
+    return t('trigger_target_current');
+}
+
+function _triggerConditionLabel(rule) {
+    if (rule.networkMode === 1) {
+        return rule.wifiSsids.length
+            ? `Wi-Fi: ${rule.wifiSsids.join(', ')}`
+            : t('network_mode_wifi');
+    }
+    if (rule.networkMode === 2) {
+        if (rule.mobileDataSubId === 'auto') return t('network_mode_mobile');
+        const sim = _simLabels[rule.mobileDataSubId];
+        return `${t('network_mode_mobile')} · ${sim ? sim + ' ' : ''}(subId ${rule.mobileDataSubId})`;
+    }
+    return t('network_mode_all');
+}
+
+function _triggerRuleTitle(rule, index) {
+    return (rule.name && rule.name.trim()) || t('trigger_rule_default_name', { n: index + 1 });
+}
+
+// FNV-1a; only used to notice that a generated config changed.
+function _hashString(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0') + str.length.toString(16);
+}
+
+function compileTriggerRules() {
+    const out = { lines: [], configs: {}, hashes: {}, errors: [] };
+    triggerSettings.rules.forEach((rule, index) => {
+        if (!rule.enabled) return;
+        const ssids = rule.networkMode === 1 && rule.wifiSsids.length
+            ? rule.wifiSsids.map(s => utoa(s)).join(',')
+            : '*';
+        const sub = rule.networkMode === 2 ? rule.mobileDataSubId : 'auto';
+        let cfg = '-';
+        let hash = '';
+        if (rule.action === 'start' && !advSettings.proMode && rule.target !== 'current') {
+            let rawUri = null;
+            if (rule.target === 'direct') {
+                rawUri = DIRECT_NODE_URI;
+            } else {
+                const node = _resolveTriggerNode(rule);
+                if (node) rawUri = node.rawUri;
+            }
+            const res = rawUri ? resolveXrayConfigChecked(rawUri) : { ok: false };
+            if (res.ok) {
+                cfg = `${rule.id}.json`;
+                hash = _hashString(res.config);
+                out.configs[cfg] = res.config;
+                out.hashes[rule.id] = hash;
+            } else {
+                // The service falls back to the Dashboard selection.
+                out.errors.push(_triggerRuleTitle(rule, index));
+            }
+        }
+        out.lines.push([rule.id, rule.networkMode, sub, ssids, rule.action, cfg, hash].join('|'));
+    });
+    return out;
+}
+
+function _writeFileB64Async(path, content) {
+    return new Promise(resolve => writeFileB64(path, content, (o, e, n) => resolve({ out: o, err: e, errno: n })));
+}
+
+function _execAsync(cmd) {
+    return new Promise(resolve => execShell(cmd, (o, e, n) => resolve({ out: o, err: e, errno: n })));
+}
+
+// Writes the trigger model, every changed per-rule config and the compiled
+// list. Resolves to { ok, error, errors (rules whose config failed),
+// changedIds (rules whose config content changed) }.
+async function writeTriggerFiles() {
+    const compiled = compileTriggerRules();
+    const first = triggerSettings.rules.find(r => r.enabled) || null;
+    const payload = JSON.stringify({
+        // Flat fields first: service.sh reads them with a line-oriented
+        // parser that takes the first occurrence of a key.
+        enabled: triggerSettings.enabled === true,
+        networkMode: first ? first.networkMode : 0,
+        mobileDataSubId: first ? first.mobileDataSubId : 'auto',
+        version: 2,
+        rules: triggerSettings.rules
+    });
+    const fail = (r) => ({ ok: false, error: r.err || t('toast_settings_save_failed'), errors: compiled.errors, changedIds: [] });
+
+    let r = await _writeFileB64Async(TRIGGER_FILE, payload);
+    if (r.errno) return fail(r);
+
+    const changedIds = Object.keys(compiled.hashes).filter(id => _triggerConfigHashes[id] !== compiled.hashes[id]);
+    const keep = Object.keys(compiled.configs);
+    if (keep.length || Object.keys(_triggerConfigHashes).length) {
+        r = await _execAsync(`mkdir -p ${shQuote(TRIGGER_CONFIG_DIR)} && chmod 700 ${shQuote(TRIGGER_CONFIG_DIR)}`);
+        if (r.errno) return fail(r);
+        for (const id of changedIds) {
+            r = await _writeFileB64Async(`${TRIGGER_CONFIG_DIR}/${id}.json`, compiled.configs[`${id}.json`]);
+            if (r.errno) return fail(r);
+        }
+        // File names are "<rule id>.json" with ids limited to [A-Za-z0-9_-].
+        const pattern = keep.length ? keep.join('|') : '__none__';
+        r = await _execAsync(
+            `for f in ${shQuote(TRIGGER_CONFIG_DIR)}/*.json; do [ -e "$f" ] || continue; ` +
+            `case "\${f##*/}" in ${pattern}) ;; *) rm -f "$f" ;; esac; done`
+        );
+    }
+    r = await _writeFileB64Async(TRIGGER_RULES_FILE, compiled.lines.length ? compiled.lines.join('\n') + '\n' : '');
+    if (r.errno) return fail(r);
+    _triggerConfigHashes = compiled.hashes;
+    return { ok: true, errors: compiled.errors, changedIds };
+}
+
+// Rewrites per-rule configs after a settings/profile change; used by
+// applyActiveConfig() so every rule's config follows the same settings.
+function syncTriggerConfigs(callback) {
+    const needed = triggerSettings.rules.some(r => r.enabled && r.action === 'start' && r.target !== 'current')
+        || Object.keys(_triggerConfigHashes).length > 0;
+    if (!needed) {
+        if (callback) callback({ ok: true, errors: [], changedIds: [] });
+        return;
+    }
+    writeTriggerFiles().then(res => {
+        if (!res.ok) console.warn('[syncTriggerConfigs]', res.error);
+        if (callback) callback(res);
+    });
+}
+
+// Profiles changed (node edited, renamed, deleted, subscription refreshed):
+// refresh rule configs, and reload the engine if the running rule's config
+// is one that changed.
+function scheduleTriggerConfigSync() {
+    if (!triggerSettings.rules.some(r => r.target === 'node')) return;
+    clearTimeout(_triggerSyncTimer);
+    _triggerSyncTimer = setTimeout(() => {
+        syncTriggerConfigs((res) => {
+            if (!res.ok || !res.changedIds.length || !triggerSettings.enabled) return;
+            execShell(`cat ${shQuote(ENGINE_TARGET_FILE)} 2>/dev/null || true`, (out) => {
+                const ruleId = (out || '').trim().split('|')[0];
+                if (ruleId && res.changedIds.includes(ruleId)) {
+                    execShell(`sh ${MODDIR}/proxy_control.sh reload`, () => _markStatusPending());
+                }
+            });
+        });
+    }, 1500);
+}
+
+// Saves the trigger immediately (rule edits, master switch) and lets the
+// service re-evaluate at once: trigger_apply re-arms a suppressed trigger and
+// switches/starts/stops the engine for the active network.
+function persistTriggerSettings(options = {}) {
+    const { quiet = false } = options;
+    clearTimeout(_triggerPersistTimer);
+    writeTriggerFiles().then(res => {
+        if (!res.ok) {
+            showToast(res.error, 'error');
+            return;
+        }
+        if (res.errors.length) {
+            showToast(t('toast_trigger_config_fallback', { rules: res.errors.join(', ') }), 'info');
+        } else if (!quiet) {
+            showToast(t('toast_settings_saved'), 'success');
+        }
+        const verb = triggerSettings.enabled ? 'trigger_apply' : 'disarm_trigger';
+        execShell(`sh ${MODDIR}/proxy_control.sh ${verb}`, () => {
+            _markStatusPending();
+            refreshTriggerInfo();
+        });
+    });
+}
+
+function onTriggerMasterToggle(cb) {
+    triggerSettings.enabled = cb.checked === true;
+    syncTriggerFields();
+    if (triggerSettings.enabled && !triggerSettings.rules.some(r => r.enabled)) {
+        showToast(t('toast_trigger_no_rules'), 'info');
+    }
+    persistTriggerSettings();
+}
+
+function syncTriggerFields() {
+    const enabled = document.getElementById('set-trigger-enabled');
+    const panel = document.getElementById('trigger-sub-fields');
+    if (panel) panel.classList.toggle('trigger-disabled', !!enabled && !enabled.checked);
+}
+
+function bindTriggerSettingsToForm() {
+    const enabled = document.getElementById('set-trigger-enabled');
+    if (enabled) enabled.checked = triggerSettings.enabled === true;
+    syncTriggerFields();
+    renderTriggerRules();
+    refreshMobileDataSimOptions('auto');
+    refreshTriggerInfo();
+}
+
+function renderTriggerRules() {
+    const container = document.getElementById('trigger-rules-container');
+    const empty = document.getElementById('trigger-rules-empty');
+    if (!container) return;
+    container.innerHTML = '';
+    const rules = triggerSettings.rules;
+    if (empty) empty.style.display = rules.length ? 'none' : 'block';
+    const activeRule = (_triggerInfo && _triggerInfo.engineRule) || '';
+    const matchRule = (_triggerInfo && _triggerInfo.matchRule) || '';
+
+    rules.forEach((rule, index) => {
+        const row = document.createElement('div');
+        row.className = 'routing-rule-row trigger-rule-row'
+            + (rule.enabled ? '' : ' rule-disabled')
+            + (rule.id === activeRule ? ' trigger-rule-running' : '');
+
+        const reorder = document.createElement('div');
+        reorder.className = 'routing-rule-reorder';
+        const up = _mkIconButton('<polyline points="18 15 12 9 6 15"/>', t('btn_move_up'), () => moveTriggerRule(index, -1));
+        up.disabled = index === 0;
+        const down = _mkIconButton('<polyline points="6 9 12 15 18 9"/>', t('btn_move_down'), () => moveTriggerRule(index, 1));
+        down.disabled = index === rules.length - 1;
+        reorder.append(up, down);
+        row.appendChild(reorder);
+
+        const info = document.createElement('div');
+        info.className = 'routing-rule-info';
+        info.onclick = () => openTriggerRuleModal(index);
+        const name = document.createElement('div');
+        name.className = 'routing-rule-name';
+        name.textContent = _triggerRuleTitle(rule, index);
+        info.appendChild(name);
+        const meta = document.createElement('div');
+        meta.className = 'routing-rule-meta';
+        meta.textContent = `${_triggerConditionLabel(rule)} → ${_triggerTargetLabel(rule)}`;
+        info.appendChild(meta);
+        const badge = document.createElement('span');
+        const missing = rule.target === 'node' && rule.action === 'start' && !_resolveTriggerNode(rule);
+        badge.className = 'routing-rule-outbound-badge '
+            + (rule.action === 'stop' ? 'tag-block' : (missing ? 'tag-node tag-missing' : 'tag-proxy'));
+        badge.textContent = rule.id === activeRule
+            ? t('trigger_badge_running')
+            : (rule.id === matchRule ? t('trigger_badge_matches') : (rule.action === 'stop' ? 'STOP' : 'START'));
+        info.appendChild(badge);
+        row.appendChild(info);
+
+        const actions = document.createElement('div');
+        actions.className = 'routing-rule-actions';
+        actions.appendChild(_mkIconButton(
+            '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
+            t('menu_edit'), () => openTriggerRuleModal(index)));
+        const del = _mkIconButton(
+            '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>',
+            t('btn_delete'), () => deleteTriggerRule(index));
+        del.classList.add('btn-delete-item');
+        actions.appendChild(del);
+        const toggle = document.createElement('input');
+        toggle.type = 'checkbox';
+        toggle.checked = rule.enabled;
+        toggle.onchange = () => {
+            rule.enabled = toggle.checked;
+            renderTriggerRules();
+            persistTriggerSettings({ quiet: true });
+        };
+        actions.appendChild(toggle);
+        row.appendChild(actions);
+        container.appendChild(row);
+    });
+}
+
+function _mkIconButton(svgInner, title, handler) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'routing-rule-icon-btn';
+    btn.title = title;
+    btn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${svgInner}</svg>`;
+    btn.onclick = (e) => { e.stopPropagation(); handler(); };
+    return btn;
+}
+
+function moveTriggerRule(index, delta) {
+    const rules = triggerSettings.rules;
+    const target = index + delta;
+    if (!rules[index] || target < 0 || target >= rules.length) return;
+    [rules[index], rules[target]] = [rules[target], rules[index]];
+    renderTriggerRules();
+    clearTimeout(_triggerPersistTimer);
+    _triggerPersistTimer = setTimeout(() => persistTriggerSettings({ quiet: true }), 800);
+}
+
+async function deleteTriggerRule(index) {
+    const rule = triggerSettings.rules[index];
+    if (!rule) return;
+    const ok = await showConfirm(t('confirm_delete_trigger_rule', { name: _triggerRuleTitle(rule, index) }));
+    if (!ok) return;
+    triggerSettings.rules.splice(index, 1);
+    renderTriggerRules();
+    renderProfiles();
+    persistTriggerSettings({ quiet: true });
+}
+
+// Options of the "Configuration" select, rebuilt on every open. Values are
+// indexes into this array, never node fields (those are untrusted text).
+let _triggerTargetOptions = [];
+
+function _populateTriggerTargetSelect(rule) {
+    const sel = document.getElementById('trigger-rule-target');
+    if (!sel) return;
+    sel.innerHTML = '';
+    _triggerTargetOptions = [
+        { target: 'current', label: t('trigger_target_current') },
+        { target: 'direct', label: t('builtin_direct_name') }
+    ];
+    Object.keys(profiles).forEach(category => {
+        (profiles[category]?.nodes || []).forEach(node => {
+            _triggerTargetOptions.push({
+                target: 'node',
+                node: { category, id: node.id, name: node.name || node.address || node.id },
+                label: `[${category}] ${node.name || node.address || node.id}`
+            });
+        });
+    });
+    let selected = 0;
+    if (rule.target === 'direct') selected = 1;
+    if (rule.target === 'node' && rule.node) {
+        const resolved = _resolveTriggerNode(rule);
+        const idx = _triggerTargetOptions.findIndex(o => o.node && resolved
+            && o.node.category === rule.node.category && o.node.id === resolved.id);
+        if (idx >= 0) {
+            selected = idx;
+        } else {
+            _triggerTargetOptions.push({
+                target: 'node',
+                node: rule.node,
+                label: t('trigger_node_missing', { name: rule.node.name || rule.node.id })
+            });
+            selected = _triggerTargetOptions.length - 1;
+        }
+    }
+    _triggerTargetOptions.forEach((o, i) => {
+        const opt = document.createElement('option');
+        opt.value = String(i);
+        opt.textContent = o.label;
+        sel.appendChild(opt);
+    });
+    sel.value = String(selected);
+}
+
+// presetNode: { category, id, name } when opened from a node trigger button.
+function openTriggerRuleModal(index, presetNode = null) {
+    if (index < 0 && triggerSettings.rules.length >= TRIGGER_MAX_RULES) {
+        showToast(t('toast_trigger_too_many', { max: TRIGGER_MAX_RULES }), 'error');
+        return;
+    }
+    _triggerEditingIndex = index;
+    const rule = index >= 0 && triggerSettings.rules[index]
+        ? triggerSettings.rules[index]
+        : normalizeTriggerRule({
+            networkMode: 1,
+            action: 'start',
+            target: presetNode ? 'node' : 'current',
+            node: presetNode
+        });
+    document.getElementById('trigger-rule-modal-title').textContent =
+        t(index >= 0 ? 'modal_trigger_rule_edit' : 'modal_trigger_rule_title');
+    document.getElementById('trigger-rule-name').value = rule.name || (presetNode ? presetNode.name : '');
+    document.getElementById('trigger-rule-enabled').checked = rule.enabled;
+    document.getElementById('trigger-rule-network').value = String(rule.networkMode);
+    document.getElementById('trigger-rule-ssids').value = rule.wifiSsids.join(', ');
+    document.getElementById('trigger-rule-action').value = rule.action;
+    refreshMobileDataSimOptions(rule.mobileDataSubId, 'trigger-rule-subid');
+    _populateTriggerTargetSelect(rule);
+    syncTriggerRuleModal();
+    applyI18n();
+    document.getElementById('trigger-rule-modal-title').textContent =
+        t(index >= 0 ? 'modal_trigger_rule_edit' : 'modal_trigger_rule_title');
+    document.getElementById('trigger-rule-modal').style.display = 'block';
+}
+
+function closeTriggerRuleModal() {
+    document.getElementById('trigger-rule-modal').style.display = 'none';
+    _triggerEditingIndex = -1;
+}
+
+function syncTriggerRuleModal() {
+    const mode = document.getElementById('trigger-rule-network').value;
+    const action = document.getElementById('trigger-rule-action').value;
+    document.getElementById('trigger-rule-ssid-row').style.display = mode === '1' ? '' : 'none';
+    document.getElementById('trigger-rule-sim-row').style.display = mode === '2' ? '' : 'none';
+    document.getElementById('trigger-rule-target-row').style.display = action === 'start' ? '' : 'none';
+    const proNote = document.getElementById('trigger-rule-pro-note');
+    if (proNote) proNote.style.display = advSettings.proMode ? '' : 'none';
+}
+
+function useCurrentSsidForTriggerRule() {
+    refreshTriggerInfo(() => {
+        const ssid = _triggerInfo && _triggerInfo.ssid;
+        if (!ssid) {
+            showToast(t('toast_trigger_no_ssid'), 'info');
+            return;
+        }
+        const input = document.getElementById('trigger-rule-ssids');
+        const list = _sanitizeSsidList(input.value);
+        if (!list.includes(ssid)) list.push(ssid);
+        input.value = list.join(', ');
+        document.getElementById('trigger-rule-network').value = '1';
+        syncTriggerRuleModal();
+    });
+}
+
+async function saveTriggerRule() {
+    const editing = _triggerEditingIndex >= 0 ? triggerSettings.rules[_triggerEditingIndex] : null;
+    const option = _triggerTargetOptions[parseInt(document.getElementById('trigger-rule-target').value, 10)]
+        || _triggerTargetOptions[0];
+    const rule = normalizeTriggerRule({
+        id: editing ? editing.id : _newTriggerRuleId(),
+        enabled: document.getElementById('trigger-rule-enabled').checked,
+        name: document.getElementById('trigger-rule-name').value.trim(),
+        networkMode: document.getElementById('trigger-rule-network').value,
+        mobileDataSubId: document.getElementById('trigger-rule-subid').value,
+        wifiSsids: document.getElementById('trigger-rule-ssids').value,
+        action: document.getElementById('trigger-rule-action').value,
+        target: option ? option.target : 'current',
+        node: option ? option.node : null
+    });
+    if (rule.networkMode !== 1) rule.wifiSsids = [];
+    if (rule.networkMode !== 2) rule.mobileDataSubId = 'auto';
+    if (rule.action === 'start' && rule.target === 'node') {
+        const node = _resolveTriggerNode(rule);
+        if (node) {
+            const res = resolveXrayConfigChecked(node.rawUri);
+            if (!res.ok) {
+                showToast(t('toast_config_invalid', { reason: res.error }), 'error');
+                return;
+            }
+        }
+    }
+    if (editing) {
+        triggerSettings.rules[_triggerEditingIndex] = rule;
+    } else {
+        triggerSettings.rules.push(rule);
+    }
+    closeTriggerRuleModal();
+    if (!triggerSettings.enabled && await showConfirm(t('confirm_enable_trigger'))) {
+        triggerSettings.enabled = true;
+        const master = document.getElementById('set-trigger-enabled');
+        if (master) master.checked = true;
+        syncTriggerFields();
+    }
+    renderTriggerRules();
+    renderProfiles();
+    persistTriggerSettings();
+}
+
+// Rules that run a given node; used for the trigger marker in the node list.
+function triggerRulesForNode(category, id) {
+    return triggerSettings.rules.filter(r => r.enabled && r.action === 'start' && r.target === 'node'
+        && r.node && r.node.category === category && (r.node.id === id || _resolveTriggerNode(r)?.id === id));
+}
+
+// Keeps rules pointing at a node through a category rename.
+function renameTriggerRuleCategory(oldName, newName) {
+    let changed = false;
+    triggerSettings.rules.forEach(r => {
+        if (r.node && r.node.category === oldName) {
+            r.node.category = newName;
+            changed = true;
+        }
+    });
+    if (changed) persistTriggerSettings({ quiet: true });
+}
+
+// Node id/name moved by an edit or a move to another category.
+function retargetTriggerRules(oldCategory, oldId, newCategory, newId, newName) {
+    let changed = false;
+    triggerSettings.rules.forEach(r => {
+        if (r.node && r.node.category === oldCategory && r.node.id === oldId) {
+            r.node = { category: newCategory, id: newId, name: newName || r.node.name };
+            changed = true;
+        }
+    });
+    if (changed) persistTriggerSettings({ quiet: true });
+}
+
+function _parseTriggerInfo(text) {
+    const kv = {};
+    (text || '').split('\n').forEach(line => {
+        const i = line.indexOf('=');
+        if (i > 0) kv[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    });
+    let ssid = '';
+    if (kv.ssid64) {
+        try { ssid = decodeBase64(kv.ssid64); } catch (e) { ssid = ''; }
+    }
+    return {
+        iface: kv.iface || '',
+        kind: kv.kind || 'none',
+        usable: kv.usable === 'true',
+        subId: kv.subid || '',
+        ssid,
+        trigger: kv.trigger === 'on',
+        suppressed: kv.suppressed === 'true',
+        matchRule: (kv.match || '').split('|')[0],
+        matchAction: (kv.match || '').split('|')[2] || '',
+        engineRule: (kv.engine || '').split('|')[0],
+        pending: kv.pending === 'true'
+    };
+}
+
+function refreshTriggerInfo(callback) {
+    const text = document.getElementById('trigger-current-text');
+    execShell(`sh ${MODDIR}/proxy_control.sh trigger_info`, (out, _err, errno) => {
+        if (errno) {
+            _triggerInfo = null;
+            if (text) text.textContent = t('trigger_current_unavailable');
+            if (callback) callback();
+            return;
+        }
+        _triggerInfo = _parseTriggerInfo(out);
+        if (text) text.textContent = _describeTriggerInfo(_triggerInfo);
+        renderTriggerRules();
+        if (callback) callback();
+    });
+}
+
+function _describeTriggerInfo(info) {
+    if (!info.iface) return t('trigger_current_none');
+    let net;
+    if (info.kind === 'mobile') {
+        const sim = _simLabels[info.subId];
+        net = `${t('network_mode_mobile')} · ${sim ? sim + ' ' : ''}${info.subId ? `(subId ${info.subId}) ` : ''}— ${info.iface}`;
+    } else {
+        net = info.ssid ? `Wi-Fi “${info.ssid}” — ${info.iface}` : `${info.iface}`;
+    }
+    let tail;
+    const idx = triggerSettings.rules.findIndex(r => r.id === info.matchRule);
+    if (!info.trigger) {
+        tail = t('trigger_current_off');
+    } else if (info.suppressed) {
+        tail = t('trigger_current_suppressed');
+    } else if (idx >= 0) {
+        tail = t('trigger_current_match', { name: _triggerRuleTitle(triggerSettings.rules[idx], idx) })
+            + (info.pending ? ` (${t('trigger_current_pending')})` : '');
+    } else {
+        tail = t('trigger_current_nomatch');
+    }
+    return `${t('trigger_current_prefix')}${net} · ${tail}`;
+}
+
+// Network tab Save. The trigger itself is saved as soon as it is edited; this
+// also persists it so one Save covers everything shown on the tab.
+function saveNetworkSettingsForm() {
+    const upstream = document.getElementById('set-upstreamiface');
+    const ipv6 = document.getElementById('set-enableipv6');
+    const ipv6Ula = document.getElementById('set-enableipv6ula');
+    const tether = document.getElementById('set-allowtether');
+    const bypassVpn = document.getElementById('set-bypassvpn');
+    const triggerEnabled = document.getElementById('set-trigger-enabled');
+
+    // Keep values loaded from disk when a cached/older WebView is missing a
+    // field added by a newer HTML bundle. A missing element must not abort the
+    // save before writeFileB64() is reached, nor erase the stored setting.
+    if (triggerEnabled) triggerSettings.enabled = triggerEnabled.checked;
+    // Mirror for older service builds; the trigger file is authoritative.
+    const first = triggerSettings.rules.find(r => r.enabled);
+    advSettings.triggerEnabled = triggerSettings.enabled === true;
+    advSettings.networkMode = first ? first.networkMode : 0;
+    advSettings.mobileDataSubId = first ? first.mobileDataSubId : 'auto';
+    if (upstream) advSettings.upstreamIface = sanitizeUpstreamIface(upstream.value);
+    if (ipv6) advSettings.enableIPv6 = ipv6.checked;
+    if (ipv6Ula) advSettings.enableIPv6ULA = ipv6Ula.checked;
+    if (tether) advSettings.allowTether = tether.checked;
+    if (bypassVpn) advSettings.bypassVpnService = bypassVpn.checked;
+    if (document.getElementById('lan-bypass-list')) {
+        advSettings.lanProxyCidrs = collectLanProxyCidrs();
+    }
+    delete advSettings.includeLan;
+
+    writeTriggerFiles().then((triggerRes) => {
+        if (!triggerRes.ok) {
+            console.error('[saveNetworkSettingsForm] trigger write failed', triggerRes.error);
+            showToast(triggerRes.error, 'error');
+            return;
+        }
+        writeFileB64(SETTINGS_FILE, JSON.stringify(advSettings), (_output, stderr, errno) => {
+            if (errno) {
+                console.error('[saveNetworkSettingsForm] settings write failed', stderr);
+                showToast(stderr || t('toast_settings_save_failed'), 'error');
+                return;
+            }
+            const finishSave = () => applyBypassIfaceForm((_o, bypassStderr, bypassErrno) => {
+                if (bypassErrno) {
+                    console.error('[saveNetworkSettingsForm] bypass list write failed', bypassStderr);
+                    showToast(bypassStderr || t('toast_settings_save_failed'), 'error');
+                    return;
+                }
+                showToast(t('toast_settings_saved'), "success");
+                applyActiveConfig({ force: true });
+                setTimeout(refreshTriggerInfo, 1500);
+            });
+            const verb = triggerSettings.enabled ? 'arm_trigger' : 'disarm_trigger';
+            execShell(`sh ${MODDIR}/proxy_control.sh ${verb}`, (_o, err, armErrno) => {
+                if (armErrno) console.warn(`[saveNetworkSettingsForm] ${verb} deferred`, err);
+                finishSave();
+            });
+        });
+    });
 }
 
 // ===== Upstream network interface =====
@@ -5789,9 +6505,11 @@ function confirmMoveNode() {
         node.id = Math.random().toString(36).substr(2, 9);
         if (_isGroupNode(node)) node.rawUri = 'pgroup://' + node.id;
     }
+    const oldId = id;
     src.nodes.splice(idx, 1);
     profiles[dest].nodes.push(node);
     categoryExpandedState[dest] = true;
+    retargetTriggerRules(category, oldId, dest, node.id, node.name);
 
     if (wasActive) {
         activeConfig = `${dest}:${node.id}`;
@@ -5852,7 +6570,7 @@ function _policyGroupMeta(g) {
     const parts = [t(POLICY_GROUP_TYPE_KEYS[g.type] || 'pg_type_random'), g.category || t('opt_pg_all')];
     if ((g.filter || '').trim()) parts.push(`/${g.filter.trim()}/i`);
     parts.push(t('pg_nodes_count', { count: _policyGroupNodes(g).length }));
-    return '⚖ ' + parts.join(' | ');
+    return parts.join(' · ');
 }
 
 // Groups created by the earlier version were kept in advSettings.policyGroups;

@@ -337,24 +337,20 @@
                     <h4 data-i18n="group_network_trigger">Passive network trigger</h4>
                     <p class="lan-bypass-desc" data-i18n="network_trigger_notice">Automatically start and stop the engine when the selected network is ready. Android's data SIM is never changed.</p>
                     <div class="setting-item-row toggle-row">
-                        <label for="set-trigger-enabled"><span data-i18n="lbl_trigger_enabled">Enable passive trigger</span><small data-i18n="desc_trigger_enabled">Wait for the selected network and proxy target, then start Xray. Stop automatically when the network no longer matches.</small></label>
-                        <input type="checkbox" id="set-trigger-enabled" onchange="syncTriggerFields()">
+                        <label for="set-trigger-enabled"><span data-i18n="lbl_trigger_enabled">Enable passive trigger</span><small data-i18n="desc_trigger_rules_enabled">Rules are checked from top to bottom; the first rule matching the active network decides which configuration runs.</small></label>
+                        <input type="checkbox" id="set-trigger-enabled" onchange="onTriggerMasterToggle(this)">
                     </div>
                     <div id="trigger-sub-fields" class="sub-setting-panel">
-                        <div class="setting-item-row">
-                            <label for="set-trigger-networkmode"><span data-i18n="lbl_trigger_network">Trigger on network</span><small data-i18n="desc_trigger_network">Choose which active network can trigger the engine.</small></label>
-                            <select id="set-trigger-networkmode" onchange="syncTriggerFields()">
-                                <option value="0" data-i18n="network_mode_all">All Networks</option>
-                                <option value="1" data-i18n="network_mode_wifi">WiFi / Ethernet Only</option>
-                                <option value="2" data-i18n="network_mode_mobile">Mobile Data Only</option>
-                            </select>
+                        <div class="trigger-current-net" id="trigger-current-net">
+                            <span class="trigger-current-text" id="trigger-current-text" data-i18n="trigger_current_loading">Reading the active network…</span>
+                            <button type="button" class="routing-rule-icon-btn" onclick="refreshTriggerInfo()" data-i18n-title="btn_refresh" title="Refresh">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                            </button>
                         </div>
-                        <div class="setting-item-row" id="trigger-mobile-sim-row">
-                            <label for="set-trigger-mobile-data-subid"><span data-i18n="lbl_trigger_mobile_sim">Trigger data SIM</span><small data-i18n="desc_trigger_mobile_sim">Only this SIM's active data interface can trigger the engine.</small></label>
-                            <select id="set-trigger-mobile-data-subid">
-                                <option value="auto" data-i18n="mobile_sim_auto">Auto (Android default)</option>
-                            </select>
-                        </div>
+                        <div id="trigger-rules-container"></div>
+                        <p class="lan-bypass-desc" id="trigger-rules-empty" data-i18n="trigger_rules_empty">No rules yet. Add one to start the engine automatically on a network.</p>
+                        <p class="lan-bypass-desc" data-i18n="trigger_no_match_note">When no rule matches, the engine is stopped.</p>
+                        <button type="button" class="btn btn-secondary trigger-add-btn" onclick="openTriggerRuleModal(-1)" data-i18n="btn_add_trigger_rule">Add rule</button>
                     </div>
                 </div>
 
@@ -767,7 +763,7 @@
                 <!-- WireGuard-specific fields -->
                 <div id="subfields-wireguard" class="conditional-fields" style="display:none;">
                     <div class="edit-item-field" style="flex-basis:100%;">
-                        <button type="button" id="btn-generate-warp" class="btn btn-secondary" onclick="generateWarpAccount()" data-i18n="btn_generate_warp" style="width:100%;">🌐 Generate built-in WARP account</button>
+                        <button type="button" id="btn-generate-warp" class="btn btn-secondary" onclick="generateWarpAccount()" data-i18n="btn_generate_warp" style="width:100%;">Generate built-in WARP account</button>
                         <small data-i18n="hint_generate_warp" style="opacity:.7;display:block;margin-top:4px;">Registers a free Cloudflare WARP account and fills the fields below. Run again anytime for a new account.</small>
                     </div>
                     <div class="edit-item-field">
@@ -1173,7 +1169,7 @@
                     </select>
                 </div>
                 <div class="chain-arrow">↓</div>
-                <div class="chain-internet-label" data-i18n="chain_internet">🌐 Internet</div>
+                <div class="chain-internet-label" data-i18n="chain_internet">Internet</div>
             </div>
         </div>
     </div>
@@ -1203,6 +1199,66 @@
     </div>
 
     <!-- Routing Rule Modal -->
+    <!-- Trigger rule editor (Network tab). Rendered values only; the list
+         itself is built with textContent in renderTriggerRules(). -->
+    <div id="trigger-rule-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-window">
+            <header class="modal-header">
+                <button class="modal-icon-btn" onclick="closeTriggerRuleModal()">←</button>
+                <h2 id="trigger-rule-modal-title" data-i18n="modal_trigger_rule_title">Trigger rule</h2>
+                <button class="modal-icon-btn check-btn" onclick="saveTriggerRule()">✓</button>
+            </header>
+            <div class="modal-body">
+                <div class="edit-item-field">
+                    <label data-i18n="lbl_trigger_rule_name">Rule name</label>
+                    <input type="text" id="trigger-rule-name" maxlength="64" data-i18n-placeholder="trigger_rule_name_placeholder" placeholder="e.g. Home Wi-Fi">
+                </div>
+                <div class="setting-item-row toggle-row" style="padding: 0 4px;">
+                    <label for="trigger-rule-enabled"><span data-i18n="lbl_trigger_rule_enabled">Rule enabled</span></label>
+                    <input type="checkbox" id="trigger-rule-enabled" checked>
+                </div>
+
+                <div class="modal-section-divider" data-i18n="trigger_section_when">WHEN</div>
+                <div class="edit-item-field">
+                    <label data-i18n="lbl_trigger_network">Trigger on network</label>
+                    <select id="trigger-rule-network" onchange="syncTriggerRuleModal()">
+                        <option value="0" data-i18n="network_mode_all">All Networks</option>
+                        <option value="1" data-i18n="network_mode_wifi">WiFi / Ethernet Only</option>
+                        <option value="2" data-i18n="network_mode_mobile">Mobile Data Only</option>
+                    </select>
+                </div>
+                <div class="edit-item-field" id="trigger-rule-ssid-row">
+                    <label data-i18n="lbl_trigger_ssids">Wi-Fi names (SSID)</label>
+                    <div style="display: flex; gap: 8px;">
+                        <input type="text" id="trigger-rule-ssids" style="flex: 1;" data-i18n-placeholder="trigger_ssids_placeholder" placeholder="Empty = any Wi-Fi. Separate names with commas">
+                        <button type="button" class="modal-icon-btn" onclick="useCurrentSsidForTriggerRule()" data-i18n="btn_use_current_ssid" style="width: auto; padding: 0 12px;">Current</button>
+                    </div>
+                    <small class="field-hint" data-i18n="desc_trigger_ssids">Only these Wi-Fi networks match. Leave empty to match any Wi-Fi or Ethernet network.</small>
+                </div>
+                <div class="edit-item-field" id="trigger-rule-sim-row">
+                    <label data-i18n="lbl_trigger_mobile_sim">Trigger data SIM</label>
+                    <select id="trigger-rule-subid">
+                        <option value="auto" data-i18n="mobile_sim_auto">Auto (Android default)</option>
+                    </select>
+                </div>
+
+                <div class="modal-section-divider" data-i18n="trigger_section_then">THEN</div>
+                <div class="edit-item-field">
+                    <label data-i18n="lbl_trigger_action">Action</label>
+                    <select id="trigger-rule-action" onchange="syncTriggerRuleModal()">
+                        <option value="start" data-i18n="trigger_action_start">Start the engine with a configuration</option>
+                        <option value="stop" data-i18n="trigger_action_stop">Keep the engine stopped</option>
+                    </select>
+                </div>
+                <div class="edit-item-field" id="trigger-rule-target-row">
+                    <label data-i18n="lbl_trigger_target">Configuration</label>
+                    <select id="trigger-rule-target"></select>
+                    <small class="field-hint" id="trigger-rule-pro-note" data-i18n="trigger_pro_mode_note">Professional mode is on: every rule runs the hand-written config.json.</small>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div id="routing-rule-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
