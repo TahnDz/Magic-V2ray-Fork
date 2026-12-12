@@ -2482,6 +2482,19 @@ async function generateWarpAccount() {
     }
 }
 
+// ALPN <select>: a stored value that is not one of the presets is kept as an extra option.
+function _setAlpnSelect(id, val) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    val = String(val || '').trim();
+    if (val && ![...el.options].some(o => o.value === val)) {
+        const o = document.createElement('option');
+        o.value = val; o.textContent = val;
+        el.appendChild(o);
+    }
+    el.value = val;
+}
+
 function _populateEditModal(node, isNew = false) {
     const d = isNew ? {
         name: "", address: "", port: node.port || "443", uuid: "", encryption: "auto", vlessEncryption: "none",
@@ -2550,7 +2563,7 @@ function _populateEditModal(node, isNew = false) {
     document.getElementById('edit-security').value = d.security;
     document.getElementById('edit-sni').value = d.sni;
     document.getElementById('edit-fingerprint').value = d.fingerprint;
-    document.getElementById('edit-alpn').value = d.alpn;
+    _setAlpnSelect('edit-alpn', d.alpn);
     document.getElementById('edit-allowinsecure').checked = !!d.allowInsecure;
     document.getElementById('edit-pcs').value = d.pcs || '';
     document.getElementById('edit-ech').value = d.ech || '';
@@ -2577,7 +2590,7 @@ function _populateEditModal(node, isNew = false) {
     // MASQUE
     {
         const mqAlpn = String(d.alpn || '');
-        document.getElementById('edit-masque-alpn').value = (/(^|,)h2(,|$)/.test(mqAlpn) && !/h3/.test(mqAlpn)) ? 'h2' : '';
+        _setAlpnSelect('edit-masque-alpn', mqAlpn || 'h3');
         document.getElementById('edit-masque-sni').value = d.sni || '';
         const mqFp = document.getElementById('edit-masque-fp');
         mqFp.value = [...mqFp.options].some(o => o.value === d.fingerprint) ? d.fingerprint : 'chrome';
