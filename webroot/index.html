@@ -162,11 +162,6 @@
                             <option value="UseSystem">UseSystem</option>
                         </select>
                     </div>
-
-                    <div class="setting-item-row">
-                        <label><span data-i18n="lbl_pinned_cert">Pinned Peer Cert SHA256</span><small data-i18n="desc_pinned_cert">Pin the SHA256 hash of the server certificate.</small></label>
-                        <input type="text" id="set-pinned-cert" placeholder="">
-                    </div>
                 </div>
 
                 <div class="settings-group-box">
@@ -231,7 +226,7 @@
                         </div>
 
                         <div class="setting-item-row toggle-row" id="dns-row-fakedns-local">
-                            <label for="set-fakedns-local"><span data-i18n="lbl_fakedns_local">Enable Fake DNS</span><small data-i18n="desc_fakedns_local">Use 198.18.0.0/15 pool to map domains to virtual IPs instantly</small><small class="routing-strategy-hint" id="fakedns-hijack-hint" data-i18n="hint_fakedns_needs_hijack" style="display:none;">Requires Hijack DNS to be enabled</small></label>
+                            <label for="set-fakedns-local"><span data-i18n="lbl_fakedns_local">Enable Fake DNS</span><small data-i18n="desc_fakedns_local">Use 198.19.0.0/16 pool to map domains to virtual IPs instantly</small><small class="routing-strategy-hint" id="fakedns-hijack-hint" data-i18n="hint_fakedns_needs_hijack" style="display:none;">Requires Hijack DNS to be enabled</small></label>
                             <input type="checkbox" id="set-fakedns-local" onchange="updateDnsGroupVisibility()">
                         </div>
 
@@ -688,9 +683,9 @@
     <div id="edit-node-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeEditNodeModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeEditNodeModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 id="modal-edit-title-text" data-i18n="modal_edit_title">Config settings</h2>
-                <button class="modal-icon-btn check-btn" onclick="saveEditedNode()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="saveEditedNode()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body">
                 <div class="edit-item-field">
@@ -795,8 +790,24 @@
                 <!-- Hysteria2-specific fields -->
                 <div id="subfields-hysteria2" class="conditional-fields" style="display:none;">
                     <div class="edit-item-field">
+                        <label data-i18n="lbl_hy2_obfs_type">Obfs Type</label>
+                        <select id="edit-hy2-obfs-type" onchange="_updateHy2ObfsVisibility()">
+                            <option value="none" data-i18n="opt_hy2_obfs_none">None</option>
+                            <option value="salamander">salamander</option>
+                            <option value="gecko">gecko</option>
+                        </select>
+                    </div>
+                    <div class="edit-item-field" id="field-hy2-obfs-password">
                         <label data-i18n="lbl_hy2_obfs_password">Obfs Password (optional)</label>
                         <input type="text" id="edit-hy2-obfs-password" placeholder="">
+                    </div>
+                    <div class="edit-item-field" id="field-hy2-min-packet" style="display:none;">
+                        <label data-i18n="lbl_hy2_min_packet">Min packet size (optional, default 512)</label>
+                        <input type="number" id="edit-hy2-min-packet" placeholder="512" min="1" max="2048">
+                    </div>
+                    <div class="edit-item-field" id="field-hy2-max-packet" style="display:none;">
+                        <label data-i18n="lbl_hy2_max_packet">Max packet size (optional, default 1200)</label>
+                        <input type="number" id="edit-hy2-max-packet" placeholder="1200" min="1" max="2048">
                     </div>
                     <div class="edit-item-field">
                         <label data-i18n="lbl_hy2_port_hopping">Port Hopping Range</label>
@@ -804,7 +815,7 @@
                     </div>
                     <div class="edit-item-field">
                         <label data-i18n="lbl_hy2_hop_interval">Hop Interval (seconds)</label>
-                        <input type="number" id="edit-hy2-hop-interval" placeholder="30" min="1">
+                        <input type="number" id="edit-hy2-hop-interval" placeholder="30" min="5">
                     </div>
                     <div class="edit-item-field">
                         <label data-i18n="lbl_hy2_bandwidth_down">Bandwidth Down</label>
@@ -818,6 +829,14 @@
                         <label data-i18n="lbl_hy2_tls">TLS (SNI)</label>
                         <input type="text" id="edit-hy2-sni" placeholder="example.com">
                     </div>
+                    <div class="edit-item-field">
+                        <label data-i18n="lbl_hy2_ech">echConfigList</label>
+                        <input type="text" id="edit-hy2-ech" placeholder="base64 echConfigList">
+                    </div>
+                    <div class="edit-item-field">
+                        <label data-i18n="lbl_hy2_pcs">Certificate fingerprint (SHA-256)</label>
+                        <input type="text" id="edit-hy2-pcs" placeholder="hex sha256">
+                    </div>
                 </div>
 
                 <!-- MASQUE-specific fields (CONNECT-IP, RFC 9484) -->
@@ -825,8 +844,12 @@
                     <div class="edit-item-field">
                         <label data-i18n="lbl_masque_http_version">HTTP version</label>
                         <select id="edit-masque-alpn">
-                            <option value="">h3 (HTTP/3, QUIC)</option>
-                            <option value="h2">h2 (HTTP/2, TCP)</option>
+                            <option value="h2,http/1.1">h2,http/1.1</option>
+                            <option value="h2">h2</option>
+                            <option value="http/1.1">http/1.1</option>
+                            <option value="h3,h2,http/1.1">h3,h2,http/1.1</option>
+                            <option value="h3,h2">h3,h2</option>
+                            <option value="h3" selected>h3</option>
                         </select>
                     </div>
                     <div class="edit-item-field">
@@ -836,12 +859,17 @@
                     <div class="edit-item-field">
                         <label data-i18n="lbl_masque_fp">TLS fingerprint (HTTP/2 only)</label>
                         <select id="edit-masque-fp">
+                            <option value="">none</option>
                             <option value="chrome">chrome</option>
                             <option value="firefox">firefox</option>
                             <option value="safari">safari</option>
+                            <option value="ios">ios</option>
+                            <option value="android">android</option>
                             <option value="edge">edge</option>
+                            <option value="360">360</option>
                             <option value="qq">qq</option>
                             <option value="random">random</option>
+                            <option value="randomized">randomized</option>
                         </select>
                     </div>
                     <div class="edit-item-field">
@@ -909,6 +937,7 @@
                         <option value="xhttp">xhttp</option>
                         <option value="h2">h2</option>
                         <option value="grpc">grpc</option>
+                        <option value="xdrive">xdrive</option>
                     </select>
                 </div>
 
@@ -1005,6 +1034,33 @@
                     </div>
                 </div>
 
+                <!-- XDRIVE subfields (VLESS only; mux is always forced on) -->
+                <div id="subfields-xdrive" class="conditional-fields">
+                    <div class="edit-item-field">
+                        <label data-i18n="lbl_xdrive_service">xdrive service</label>
+                        <select id="edit-xdrive-service">
+                            <option value="google-drive">google-drive</option>
+                            <option value="s3">s3</option>
+                            <option value="template">template</option>
+                            <option value="local">local</option>
+                        </select>
+                    </div>
+                    <div class="edit-item-field">
+                        <label data-i18n="lbl_xdrive_folder">xdrive remote folder</label>
+                        <input type="text" id="edit-xdrive-folder" placeholder="/xdrive/remote/folder">
+                    </div>
+                    <div class="edit-item-field">
+                        <label data-i18n="lbl_xdrive_secrets">xdrive secrets</label>
+                        <input type="text" id="edit-xdrive-secrets" placeholder="secret-key" autocomplete="off" spellcheck="false">
+                        <small class="field-hint" data-i18n="hint_xdrive_secrets">Comma-separated (Google Drive: ClientID,ClientSecret,RefreshToken; S3: AccessKey,SecretKey[,SessionToken]).</small>
+                    </div>
+                    <div class="edit-item-field">
+                        <label data-i18n="lbl_xdrive_extra">xdrive extra (JSON)</label>
+                        <textarea id="edit-xdrive-extra" rows="3" spellcheck="false" placeholder='{ "xdriveobj" : "value" }'></textarea>
+                        <small class="field-hint" data-i18n="hint_xdrive_extra">Raw XDriveObject JSON (s3, template, xmux, eagerWindowMs...). Mux is always enabled for xdrive; VLESS encryption is required.</small>
+                    </div>
+                </div>
+
                 <!-- H2 subfields -->
                 <div id="subfields-h2" class="conditional-fields">
                     <div class="edit-item-field">
@@ -1071,17 +1127,30 @@
                     <div class="edit-item-field">
                         <label data-i18n="lbl_fingerprint">Fingerprint</label>
                         <select id="edit-fingerprint">
+                            <option value="">none</option>
                             <option value="chrome">chrome</option>
                             <option value="firefox">firefox</option>
                             <option value="safari">safari</option>
+                            <option value="ios">ios</option>
+                            <option value="android">android</option>
                             <option value="edge">edge</option>
+                            <option value="360">360</option>
                             <option value="qq">qq</option>
                             <option value="random">random</option>
+                            <option value="randomized">randomized</option>
                         </select>
                     </div>
                     <div class="edit-item-field">
                         <label data-i18n="lbl_alpn">ALPN</label>
-                        <input type="text" id="edit-alpn" placeholder="h2,http/1.1">
+                        <select id="edit-alpn">
+                            <option value="">(default)</option>
+                            <option value="h2,http/1.1">h2,http/1.1</option>
+                            <option value="h2">h2</option>
+                            <option value="http/1.1">http/1.1</option>
+                            <option value="h3,h2,http/1.1">h3,h2,http/1.1</option>
+                            <option value="h3,h2">h3,h2</option>
+                            <option value="h3">h3</option>
+                        </select>
                     </div>
                 </div>
 
@@ -1142,32 +1211,20 @@
     <div id="proxy-chain-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeProxyChainModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeProxyChainModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 data-i18n="modal_proxy_chain_title">Add Proxy Chain</h2>
-                <button class="modal-icon-btn check-btn" onclick="saveProxyChain()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="saveProxyChain()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body" style="padding: 16px; display: flex; flex-direction: column; gap: 18px;">
                 <div class="chain-info-box" data-i18n="proxy_chain_desc">
-                    Traffic flows: Client → Hop 1 → Hop 2 → Internet.<br>
-                    Hop 2's traffic is tunneled inside Hop 1.
+                    Traffic flows: Client → Hop 1 → Hop 2 → … → Hop N → Internet.<br>
+                    Each hop's traffic is tunneled inside the previous hop.
                 </div>
                 <div class="edit-item-field">
                     <label data-i18n="lbl_chain_name">Chain Name</label>
                     <input type="text" id="chain-name" placeholder="My Proxy Chain">
                 </div>
-                <div class="edit-item-field">
-                    <label data-i18n="lbl_hop1">Hop 1 (Outer / Entry)</label>
-                    <select id="chain-hop1">
-                        <option value="" data-i18n="chain_select_node">— Select a node —</option>
-                    </select>
-                </div>
-                <div class="chain-arrow">↓</div>
-                <div class="edit-item-field">
-                    <label data-i18n="lbl_hop2">Hop 2 (Inner / Exit)</label>
-                    <select id="chain-hop2">
-                        <option value="" data-i18n="chain_select_node">— Select a node —</option>
-                    </select>
-                </div>
+                <div id="chain-hop-list" class="chain-hop-list"></div>
                 <div class="chain-arrow">↓</div>
                 <div class="chain-internet-label" data-i18n="chain_internet">Internet</div>
             </div>
@@ -1178,9 +1235,9 @@
     <div id="import-routing-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeImportRoutingModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeImportRoutingModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 data-i18n="modal_import_rules_title">Import Presets from JSON</h2>
-                <button class="modal-icon-btn check-btn" onclick="importRoutingRulesFromJson()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="importRoutingRulesFromJson()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body" style="padding: 16px; display: flex; flex-direction: column; gap: 14px;">
                 <div class="chain-info-box" data-i18n="import_rules_desc">
@@ -1204,9 +1261,9 @@
     <div id="trigger-rule-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeTriggerRuleModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeTriggerRuleModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 id="trigger-rule-modal-title" data-i18n="modal_trigger_rule_title">Trigger rule</h2>
-                <button class="modal-icon-btn check-btn" onclick="saveTriggerRule()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="saveTriggerRule()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body">
                 <div class="edit-item-field">
@@ -1262,9 +1319,9 @@
     <div id="routing-rule-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeRoutingRuleModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeRoutingRuleModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 id="routing-rule-modal-title" data-i18n="modal_add_rule_title">Add Routing Rule</h2>
-                <button class="modal-icon-btn check-btn" onclick="saveRoutingRule()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="saveRoutingRule()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body">
                 <div class="edit-item-field">
@@ -1292,6 +1349,16 @@
                 <div class="edit-item-field">
                     <label data-i18n="lbl_port">port</label>
                     <input type="text" id="rule-port" placeholder="443 or 1000-2000">
+                </div>
+
+                <div class="edit-item-field">
+                    <label data-i18n="lbl_source_ip">sourceIP</label>
+                    <input type="text" id="rule-source-ip" data-i18n-placeholder="rule_match_placeholder" placeholder="Separated by commas(,), e.g. 192.168.43.0/24" autocapitalize="off" autocomplete="off" spellcheck="false">
+                </div>
+
+                <div class="edit-item-field">
+                    <label data-i18n="lbl_source_port">sourcePort</label>
+                    <input type="text" id="rule-source-port" placeholder="443 or 1000-2000" autocomplete="off">
                 </div>
 
                 <div class="edit-item-field">
@@ -1324,9 +1391,9 @@
     <div id="hosts-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeHostModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeHostModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 id="hosts-modal-title" data-i18n="modal_add_host_title">Add Host</h2>
-                <button class="modal-icon-btn check-btn" onclick="saveHostEntry()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="saveHostEntry()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body">
                 <div class="edit-item-field">
@@ -1345,9 +1412,9 @@
     <div id="dns-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeDnsModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeDnsModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 data-i18n="modal_dns_title">DNS servers</h2>
-                <button class="modal-icon-btn check-btn" onclick="saveDnsModal()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="saveDnsModal()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body dns-modal-body" id="dns-modal-body"></div>
         </div>
@@ -1357,9 +1424,9 @@
     <div id="edit-sub-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeEditSubModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeEditSubModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 data-i18n="modal_edit_sub_title">Edit Subscription</h2>
-                <button class="modal-icon-btn check-btn" onclick="saveEditedSubscription()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="saveEditedSubscription()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body" style="padding: 16px; display: flex; flex-direction: column; gap: 14px;">
                 <div class="edit-item-field">
@@ -1395,9 +1462,9 @@
     <div id="add-category-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeAddCategoryModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeAddCategoryModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 data-i18n="modal_add_category_title">Add category</h2>
-                <button class="modal-icon-btn check-btn" onclick="saveNewCategory()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="saveNewCategory()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body" style="padding: 16px; display: flex; flex-direction: column; gap: 14px;">
                 <div class="edit-item-field">
@@ -1412,9 +1479,9 @@
     <div id="move-node-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closeMoveNodeModal()">←</button>
+                <button class="modal-icon-btn" onclick="closeMoveNodeModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 data-i18n="modal_move_node_title">Move to category</h2>
-                <button class="modal-icon-btn check-btn" onclick="confirmMoveNode()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="confirmMoveNode()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body" style="padding: 16px; display: flex; flex-direction: column; gap: 14px;">
                 <div class="edit-item-field">
@@ -1433,9 +1500,9 @@
     <div id="policy-group-modal" class="modal-overlay" style="display: none;">
         <div class="modal-window">
             <header class="modal-header">
-                <button class="modal-icon-btn" onclick="closePolicyGroupModal()">←</button>
+                <button class="modal-icon-btn" onclick="closePolicyGroupModal()" aria-label="Back"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
                 <h2 id="pg-modal-title" data-i18n="modal_add_pg_title">Add policy group</h2>
-                <button class="modal-icon-btn check-btn" onclick="savePolicyGroup()">✓</button>
+                <button class="modal-icon-btn check-btn" onclick="savePolicyGroup()" aria-label="Save"><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button>
             </header>
             <div class="modal-body" style="padding: 16px; display: flex; flex-direction: column; gap: 14px;">
                 <div class="edit-item-field">

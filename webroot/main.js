@@ -152,6 +152,15 @@ function shQuote(str) {
 // Writes `content` to `path` without ever placing it in the command line as
 // text. Base64 output is [A-Za-z0-9+/=] only, so it cannot break quoting.
 // Files are created 0600 under a 077 umask — they hold server credentials.
+// A single exec() carrying the whole payload only works while the command stays small: a
+// plain `sh -c <command>` (KernelSU WebUI, root managers) is capped at ~128 KB per
+// argument, so a config holding a large dns.hosts was cut off / refused and the core then
+// started from a missing, empty or truncated config.json. Big payloads are therefore
+// appended to a staging file in WRITE_CHUNK-sized pieces (each exec stays far below the
+// limit) and decoded once at the end.
+const WRITE_CHUNK = 48000; // base64 chars per exec; multiple of 4, well under 128 KB
+let _writeSeq = 0;
+
 function writeFileB64(path, content, callback) {
     let encoded;
     try {
@@ -161,11 +170,38 @@ function writeFileB64(path, content, callback) {
         if (callback) callback('', String(e), 1);
         return;
     }
+    const cb = callback || (() => {});
     const p = shQuote(path);
-    execShell(
-        `umask 077; printf '%s' ${shQuote(encoded)} | base64 -d > ${p} && chmod 600 ${p}`,
-        callback || (() => {})
-    );
+
+    if (encoded.length <= WRITE_CHUNK) {
+        execShell(
+            `umask 077; printf '%s' ${shQuote(encoded)} | base64 -d > ${p} && chmod 600 ${p}`,
+            cb
+        );
+        return;
+    }
+
+    const stage = shQuote(`${path}.${Date.now().toString(36)}${(++_writeSeq).toString(36)}.b64`);
+    let pos = 0;
+    const step = (out, err, errno) => {
+        if (errno) {
+            execShell(`rm -f ${stage}`, () => cb(out, err, errno));
+            return;
+        }
+        if (pos >= encoded.length) {
+            execShell(
+                `umask 077; base64 -d ${stage} > ${p}; rc=$?; rm -f ${stage}; ` +
+                `[ $rc -eq 0 ] && chmod 600 ${p}; exit $rc`,
+                cb
+            );
+            return;
+        }
+        const part = encoded.slice(pos, pos + WRITE_CHUNK);
+        const redirect = pos === 0 ? '>' : '>>';
+        pos += WRITE_CHUNK;
+        execShell(`umask 077; printf '%s' ${shQuote(part)} ${redirect} ${stage}`, step);
+    };
+    step('', '', 0);
 }
 
 function saveProfiles() {
@@ -830,13 +866,24 @@ async function fetchSubscription(category, url, isReload = false) {
 
     const userAgent = (profiles[category]?.useragent || "").trim() || DEFAULT_SUB_USERAGENT;
 
+    // The Subscription-Userinfo response header (quota / expiry) is appended
+    // after the body by curl's %header{} write-out, behind a marker line.
     const cmd = `${MODDIR}/bin/curl ${viaProxy} ${tlsArgs} -sSL -f --max-redirs 3 ` +
                 `-A ${shQuote(userAgent)} ` +
                 `--proto '=http,https' --proto-redir '=http,https' ` +
+                `-w ${shQuote('\\n' + SUB_USERINFO_MARK + '%header{subscription-userinfo}')} ` +
                 `--max-time 15 ${shQuote(url)}`;
 
-    execShell(cmd, (res) => {
+    execShell(cmd, (out) => {
         hideLoading();
+
+        let res = out || '';
+        let userinfo = '';
+        const markAt = res.lastIndexOf(SUB_USERINFO_MARK);
+        if (markAt !== -1) {
+            userinfo = res.slice(markAt + SUB_USERINFO_MARK.length).trim();
+            res = res.slice(0, markAt);
+        }
 
         if (!res || res.trim() === "") {
             return showToast(t('toast_fetch_failed'), "error");
@@ -856,8 +903,83 @@ async function fetchSubscription(category, url, isReload = false) {
             }
         }
 
-        parseAndAppendNodes(category, extractUrisFromText(parsedContent), url, isReload);
+        const uris = extractUrisFromText(parsedContent);
+
+        // Quota / expiry from the Subscription-Userinfo response header, stored before
+        // parseAndAppendNodes() so its single saveProfiles()/renderProfiles() includes it.
+        // A reload without the header clears a stale value.
+        if (uris.length) {
+            if (!profiles[category]) profiles[category] = { url: url, nodes: [] };
+            const usage = parseSubUserinfo(userinfo);
+            if (usage) profiles[category].usage = usage; else delete profiles[category].usage;
+        }
+
+        parseAndAppendNodes(category, uris, url, isReload);
     });
+}
+
+// Marker between the subscription body and the Subscription-Userinfo value in curl's output.
+const SUB_USERINFO_MARK = '__MV_SUB_USERINFO__:';
+
+// "upload=3227862256; download=49747199155; total=1073741822926258200; expire=1798437240"
+// -> {up, down, total, expire} (bytes / unix seconds), or null when nothing usable is in it.
+// Values past 2^53 lose their last digits as Numbers, which is irrelevant for a GB display.
+function parseSubUserinfo(header) {
+    if (!header || typeof header !== 'string' || header.length > 512) return null;
+    const f = {};
+    header.split(';').forEach(part => {
+        const i = part.indexOf('=');
+        if (i < 0) return;
+        const v = parseFloat(part.slice(i + 1).trim());
+        if (isFinite(v) && v >= 0) f[part.slice(0, i).trim().toLowerCase()] = v;
+    });
+    const up = f.upload || 0, down = f.download || 0;
+    const total = f.total || 0, expire = f.expire || 0;
+    if (!total && !expire && !up && !down) return null;
+    return { up, down, total, expire };
+}
+
+function _fmtBytesGB(n, nf) {
+    const GB = 1024 * 1024 * 1024;
+    if (n < GB) return nf.format(n / (1024 * 1024)) + ' MB';
+    if (n >= GB * 1024) return nf.format(n / (GB * 1024)) + ' TB';
+    return nf.format(n / GB) + ' GB';
+}
+
+// Usage bar + expiry line shown under a subscription's header.
+function _mkSubUsageRow(usage) {
+    const locale = currentLang === 'zh-tw' ? 'zh-TW' : currentLang;
+    const nf = new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    const used = (usage.up || 0) + (usage.down || 0);
+    const row = document.createElement('div');
+    row.className = 'sub-usage-row';
+    if (usage.total > 0) {
+        const pct = Math.min(100, used / usage.total * 100);
+        const bar = document.createElement('div');
+        bar.className = 'sub-usage-bar' + (pct >= 90 ? ' danger' : '');
+        const fill = document.createElement('div');
+        fill.className = 'sub-usage-fill';
+        fill.style.width = pct + '%';
+        const label = document.createElement('span');
+        label.textContent = `${_fmtBytesGB(used, nf)}/${_fmtBytesGB(usage.total, nf)}`;
+        bar.appendChild(fill);
+        bar.appendChild(label);
+        row.appendChild(bar);
+    } else {
+        const label = document.createElement('span');
+        label.className = 'sub-usage-text';
+        label.textContent = _fmtBytesGB(used, nf);
+        row.appendChild(label);
+    }
+    if (usage.expire > 0) {
+        const exp = document.createElement('small');
+        exp.className = 'sub-usage-expire' + (usage.expire * 1000 < Date.now() ? ' expired' : '');
+        const d = new Date(usage.expire * 1000);
+        const when = d.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' });
+        exp.textContent = t(usage.expire * 1000 < Date.now() ? 'sub_expired_at' : 'sub_valid_until', { date: when });
+        row.appendChild(exp);
+    }
+    return row;
 }
  
 function buildNodeKey(node) {
@@ -1264,11 +1386,7 @@ function _resolveXrayConfig(rawUri) {
         rawUri = members[0].rawUri;
     }
     if (rawUri && rawUri.startsWith('chain://')) {
-        const fakeRawUri = rawUri.replace(/^chain:\/\//i, 'https://');
-        const u = new URL(fakeRawUri);
-        const hop1Uri = u.searchParams.get('hop1') || '';
-        const hop2Uri = u.searchParams.get('hop2') || '';
-        config_json = convert_chain_uris_to_xray_json(hop1Uri, hop2Uri, genSettings);
+        config_json = convert_chain_hops_to_xray_json(parseChainHops(rawUri), genSettings);
     } else {
         config_json = convert_uri_to_xray_json(rawUri, genSettings);
     }
@@ -1288,11 +1406,15 @@ async function selectNode(category, id) {
         return;
     }
 
-    // Plaintext VLESS (no TLS/REALITY, no VLESS Encryption): swap the usual
-    // confirmation for an explicit warning, so it is a deliberate choice.
+    // Plaintext VLESS (no TLS/REALITY, no VLESS Encryption) or plaintext Trojan
+    // (no TLS): swap the usual confirmation for an explicit warning, so it is a
+    // deliberate choice. A chain with both kinds of hop shows both warnings.
     const nodeName = node.name || node.address || id;
-    const confirmed = isPlainVlessUri(node.rawUri)
-        ? await showConfirm(t('warn_plain_vless', { name: nodeName }), { okText: t('warn_plain_vless_ok') })
+    const plainWarnings = [];
+    if (isPlainVlessUri(node.rawUri)) plainWarnings.push(t('warn_plain_vless', { name: nodeName }));
+    if (isPlainTrojanUri(node.rawUri)) plainWarnings.push(t('warn_plain_trojan', { name: nodeName }));
+    const confirmed = plainWarnings.length
+        ? await showConfirm(plainWarnings.join('\n\n'), { okText: t('warn_plain_vless_ok') })
         : await showConfirm(t('confirm_connect_node', { name: nodeName }));
     if (!confirmed) return;
 
@@ -1488,6 +1610,7 @@ function renderProfiles() {
 
         header.appendChild(menuWrap);
         group.appendChild(header);
+        if (profiles[category].usage) group.appendChild(_mkSubUsageRow(profiles[category].usage));
 
         const listNode = document.createElement('div');
         listNode.className = 'nodes-list';
@@ -1506,17 +1629,10 @@ function renderProfiles() {
                 const g = _findPolicyGroup(node.id);
                 metaLine = g ? _policyGroupMeta(g) : '';
             } else if (isChain) {
-                try {
-                    const fakeRawUri = node.rawUri.replace(/^chain:\/\//i, 'https://');
-                    const u = new URL(fakeRawUri);
-                    const hop1Uri = u.searchParams.get('hop1') || '';
-                    const hop2Uri = u.searchParams.get('hop2') || '';
-                    const proto1 = hop1Uri.split('://')[0].toUpperCase();
-                    const proto2 = hop2Uri.split('://')[0].toUpperCase();
-                    metaLine = `${t('node_meta_chain')} · ${proto1} → ${proto2}`;
-                } catch(e) {
-                    metaLine = t('node_meta_chain');
-                }
+                const chainHops = parseChainHops(node.rawUri);
+                metaLine = chainHops.length
+                    ? `${t('node_meta_chain')} · ${chainHops.map(hop => hop.split('://')[0].toUpperCase()).join(' → ')}`
+                    : t('node_meta_chain');
             } else {
                 // Assigned via textContent below, so no manual escaping here.
                 metaLine = `${(node.protocol || '').toUpperCase()} · ${bracketIPv6(node.address)}:${node.port}`;
@@ -1735,6 +1851,11 @@ function getFullNodeDetails(node) {
         xhttpHost: "",
         xhttpPath: "/",
         xhttpExtra: "",
+        // XDRIVE
+        xdriveService: "google-drive",
+        xdriveFolder: "",
+        xdriveSecrets: "",
+        xdriveExtra: "",
         // FinalMask (streamSettings.finalmask, network-agnostic)
         finalMask: "",
         // H2
@@ -1766,7 +1887,10 @@ function getFullNodeDetails(node) {
         wgReserved: "",
         wgLocalAddress: "172.16.0.2/32",
         // Hysteria2
+        hy2ObfsType: "",
         hy2ObfsPassword: "",
+        hy2MinPacket: "",
+        hy2MaxPacket: "",
         hy2PortHopping: "",
         hy2HopInterval: "",
         hy2BandwidthDown: "",
@@ -1807,7 +1931,7 @@ function getFullNodeDetails(node) {
             d.alterId = c.aid !== undefined ? String(c.aid) : "0";
             d.headerType = c.type || "none";
             // Per-network fields
-            d.finalMask = _normalizeFinalMask(c.finalmask);
+            d.finalMask = _normalizeFinalMask(c.fm || c.finalmask);
 
             if (c.net === 'tcp') {
                 d.tcpHeaderType = c.type || "none";
@@ -1874,7 +1998,7 @@ function getFullNodeDetails(node) {
             d.pcs = p.get('pcs') || '';
             d.ech = p.get('ech') || '';
             d.vcn = p.get('vcn') || '';
-            d.finalMask = _normalizeFinalMask(p.get('finalmask'));
+            d.finalMask = _normalizeFinalMask(p.get('fm') || p.get('finalmask'));
             d.vlessEncryption = p.get('encryption') || 'none';
 
             // Per-network fields
@@ -1899,6 +2023,11 @@ function getFullNodeDetails(node) {
                 d.xhttpHost = p.get('host') || '';
                 d.xhttpPath = p.get('path') || '/';
                 try { d.xhttpExtra = p.get('extra') ? JSON.stringify(JSON.parse(p.get('extra'))) : ''; } catch(e) { d.xhttpExtra = p.get('extra') || ''; }
+            } else if (d.network === 'xdrive') {
+                d.xdriveService = p.get('service') || 'google-drive';
+                d.xdriveFolder = p.get('folder') || '';
+                d.xdriveSecrets = p.get('secrets') || '';
+                try { d.xdriveExtra = p.get('extra') ? JSON.stringify(JSON.parse(p.get('extra'))) : ''; } catch(e) { d.xdriveExtra = p.get('extra') || ''; }
             } else if (d.network === 'h2' || d.network === 'http') {
                 d.h2Host = p.get('host') || '';
                 d.h2Path = p.get('path') || '/';
@@ -1966,7 +2095,7 @@ function getFullNodeDetails(node) {
                     d.pcs = p.get('pcs') || '';
                     d.ech = p.get('ech') || '';
             d.vcn = p.get('vcn') || '';
-                    d.finalMask = _normalizeFinalMask(p.get('finalmask'));
+                    d.finalMask = _normalizeFinalMask(p.get('fm') || p.get('finalmask'));
 
                     if (d.network === 'tcp') {
                         d.tcpHeaderType = p.get('headerType') || 'none';
@@ -2054,13 +2183,18 @@ function getFullNodeDetails(node) {
             d.uuid = decodeURIComponent(u.username);
             const obfs = p.get('obfs-password') || p.get('obfsPassword') || "";
             d.hy2ObfsPassword = obfs;
+            const obfsT = (p.get('obfs') || "").toLowerCase();
+            d.hy2ObfsType = obfs ? (obfsT === 'gecko' ? 'gecko' : 'salamander') : "";
+            d.hy2MinPacket = p.get('minPacketSize') || "";
+            d.hy2MaxPacket = p.get('maxPacketSize') || "";
+            d.pcs = p.get('pinSHA256') || p.get('pcs') || "";
             d.hy2Sni = p.get('sni') || p.get('peer') || "";
             d.hy2BandwidthDown = p.get('down') || p.get('bandwidth') || "";
             d.hy2BandwidthUp = p.get('up') || "";
             d.hy2PortHopping = p.get('mport') || "";
             d.hy2HopInterval = p.get('hopInterval') || "";
             d.ech = p.get('ech') || "";
-            d.finalMask = _normalizeFinalMask(p.get('finalmask'));
+            d.finalMask = _normalizeFinalMask(p.get('fm') || p.get('finalmask'));
         } catch(e) {}
     }
 
@@ -2071,14 +2205,19 @@ function getFullNodeDetails(node) {
             const p = new URLSearchParams(u.search);
             d.uuid = "";
             d.security = 'tls';
-            d.proxyUsername = u.username ? decodeURIComponent(u.username) : "";
-            d.proxyPassword = u.password ? decodeURIComponent(u.password) : "";
+            // v2rayNG shape: with `publickey` (or legacy wpk/wpub) the userinfo
+            // is the WARP private key, otherwise it is Basic auth user[:pass].
+            const mqWpub = p.get('publickey') || p.get('wpub') || "";
+            const mqWpk = p.get('wpk') || (mqWpub && u.username ? decodeURIComponent(u.username) : "");
+            const mqIsWarp = !!mqWpk;
+            d.proxyUsername = (!mqIsWarp && u.username) ? decodeURIComponent(u.username) : "";
+            d.proxyPassword = (!mqIsWarp && u.password) ? decodeURIComponent(u.password) : "";
             d.masqueHost = p.get('host') || "";
             d.masquePath = p.get('path') || "";
             d.masqueHeaders = p.get('headers') || "";
             d.masqueDns = p.get('dns') || "";
-            d.masqueWarpPrivateKey = p.get('wpk') || "";
-            d.masqueWarpPublicKey = p.get('wpub') || "";
+            d.masqueWarpPrivateKey = mqWpk;
+            d.masqueWarpPublicKey = mqWpub;
             d.masqueAddress = p.get('address') || "";
             d.sni = p.get('sni') || "";
             d.alpn = p.get('alpn') || "";
@@ -2086,7 +2225,7 @@ function getFullNodeDetails(node) {
             d.pcs = p.get('pcs') || "";
             d.vcn = p.get('vcn') || "";
             d.ech = "";
-            d.finalMask = _normalizeFinalMask(p.get('finalmask'));
+            d.finalMask = _normalizeFinalMask(p.get('fm') || p.get('finalmask'));
         } catch(e) {}
     }
 
@@ -2170,7 +2309,7 @@ function serializeNodeDetailsToUri(d, protocol) {
             if (d.spiderX) params.set('spx', d.spiderX);
             if (d.pqv) params.set('pqv', d.pqv);
         }
-        if (d.finalMask) params.set('finalmask', d.finalMask);
+        if (d.finalMask) params.set('fm', d.finalMask);
         let pStr = params.toString();
         if (pStr) urlStr += "?" + pStr;
 
@@ -2197,14 +2336,25 @@ function serializeNodeDetailsToUri(d, protocol) {
     // Hysteria2
     if (protocol === 'hysteria2') {
         const params = new URLSearchParams();
-        if (d.hy2ObfsPassword) { params.set('obfs', 'salamander'); params.set('obfs-password', d.hy2ObfsPassword); }
+        params.set('security', 'tls');
+        // "allowInsecure" was removed by Xray-core; never emit it into the exported URI.
+        if (d.hy2ObfsPassword && d.hy2ObfsType !== 'none') {
+            const isGecko = (d.hy2ObfsType === 'gecko');
+            params.set('obfs', isGecko ? 'gecko' : 'salamander');
+            params.set('obfs-password', d.hy2ObfsPassword);
+            if (isGecko) {
+                if (d.hy2MinPacket) params.set('minPacketSize', d.hy2MinPacket);
+                if (d.hy2MaxPacket) params.set('maxPacketSize', d.hy2MaxPacket);
+            }
+        }
+        if (d.pcs) params.set('pinSHA256', d.pcs);
         if (d.hy2Sni) params.set('sni', d.hy2Sni);
         if (d.hy2BandwidthDown) params.set('down', d.hy2BandwidthDown);
         if (d.hy2BandwidthUp) params.set('up', d.hy2BandwidthUp);
         if (d.hy2PortHopping) params.set('mport', d.hy2PortHopping);
         if (d.hy2HopInterval) params.set('hopInterval', d.hy2HopInterval);
         if (d.ech) params.set('ech', d.ech);
-        if (d.finalMask) params.set('finalmask', d.finalMask);
+        if (d.finalMask) params.set('fm', d.finalMask);
         const user = d.uuid ? encodeURIComponent(d.uuid) : "";
         let urlStr = `hysteria2://${user}@${bracketIPv6(d.address)}:${d.port}`;
         const pStr = params.toString();
@@ -2216,24 +2366,28 @@ function serializeNodeDetailsToUri(d, protocol) {
     // MASQUE
     if (protocol === 'masque') {
         const params = new URLSearchParams();
+        params.set('type', 'masque');
+        params.set('security', 'tls');
         if (d.masqueHost) params.set('host', d.masqueHost);
         if (d.masquePath) params.set('path', d.masquePath);
         if (d.masqueHeaders) params.set('headers', d.masqueHeaders);
         if (d.masqueDns) params.set('dns', d.masqueDns);
         if (d.masqueWarpPrivateKey) {
-            params.set('wpk', d.masqueWarpPrivateKey);
-            if (d.masqueWarpPublicKey) params.set('wpub', d.masqueWarpPublicKey);
+            if (d.masqueWarpPublicKey) params.set('publickey', d.masqueWarpPublicKey);
             if (d.masqueAddress) params.set('address', d.masqueAddress);
         }
         if (d.sni) params.set('sni', d.sni);
-        if (d.alpn) params.set('alpn', d.alpn);
+        params.set('alpn', d.alpn || 'h3');
         if (d.fingerprint && d.fingerprint !== 'chrome') params.set('fp', d.fingerprint);
         if (d.pcs) params.set('pcs', d.pcs);
         if (d.vcn) params.set('vcn', d.vcn);
-        if (d.finalMask) params.set('finalmask', d.finalMask);
-        // user/pass cannot be combined with a WARP device.
+        if (d.finalMask) params.set('fm', d.finalMask);
+        // The WARP private key is the userinfo (v2rayNG); user/pass cannot be
+        // combined with a WARP device.
         let auth = "";
-        if (!d.masqueWarpPrivateKey && (d.proxyUsername || d.proxyPassword)) {
+        if (d.masqueWarpPrivateKey) {
+            auth = encodeURIComponent(d.masqueWarpPrivateKey) + "@";
+        } else if (d.proxyUsername || d.proxyPassword) {
             auth = encodeURIComponent(d.proxyUsername || "");
             if (d.proxyPassword) auth += ":" + encodeURIComponent(d.proxyPassword);
             auth += "@";
@@ -2308,7 +2462,7 @@ function serializeNodeDetailsToUri(d, protocol) {
             c.mode = d.grpcMode || "gun";
             c.authority = d.grpcAuth || "";
         }
-        if (d.finalMask) { try { c.finalmask = JSON.parse(d.finalMask); } catch(e) {} }
+        if (d.finalMask) { try { c.fm = JSON.parse(d.finalMask); } catch(e) {} }
         return "vmess://" + utoa(JSON.stringify(c));
     } else {
         let urlStr = `${protocol}://${encodeURIComponent(d.uuid)}@${bracketIPv6(d.address)}:${d.port}`;
@@ -2349,6 +2503,11 @@ function serializeNodeDetailsToUri(d, protocol) {
             if (d.xhttpHost) params.set('host', d.xhttpHost);
             if (d.xhttpPath) params.set('path', d.xhttpPath);
             if (d.xhttpExtra) { try { params.set('extra', d.xhttpExtra); } catch(e) {} }
+        } else if (d.network === 'xdrive') {
+            if (d.xdriveService) params.set('service', d.xdriveService);
+            if (d.xdriveFolder) params.set('folder', d.xdriveFolder);
+            if (d.xdriveSecrets) params.set('secrets', d.xdriveSecrets);
+            if (d.xdriveExtra) params.set('extra', d.xdriveExtra);
         } else if (d.network === 'h2' || d.network === 'http') {
             if (d.h2Host) params.set('host', d.h2Host);
             if (d.h2Path) params.set('path', d.h2Path);
@@ -2366,7 +2525,7 @@ function serializeNodeDetailsToUri(d, protocol) {
         if (protocol === 'vless' && d.vlessEncryption && d.vlessEncryption !== 'none') {
             params.set('encryption', d.vlessEncryption);
         }
-        if (d.finalMask) params.set('finalmask', d.finalMask);
+        if (d.finalMask) params.set('fm', d.finalMask);
         let pStr = params.toString();
         if (pStr) urlStr += "?" + pStr;
         if (d.name) urlStr += "#" + encodeURIComponent(d.name);
@@ -2528,17 +2687,32 @@ async function generateWarpAccount() {
     }
 }
 
+// ALPN <select>: a stored value that is not one of the presets is kept as an extra option.
+function _setAlpnSelect(id, val) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    val = String(val || '').trim();
+    if (val && ![...el.options].some(o => o.value === val)) {
+        const o = document.createElement('option');
+        o.value = val; o.textContent = val;
+        el.appendChild(o);
+    }
+    el.value = val;
+}
+
 function _populateEditModal(node, isNew = false) {
     const d = isNew ? {
         name: "", address: "", port: node.port || "443", uuid: "", encryption: "auto", vlessEncryption: "none",
         flow: "", network: "tcp", tcpHeaderType: "none", tcpHttpHost: "", tcpHttpPath: "/",
         kcpHeader: "none", kcpHost: "", kcpSeed: "", wsPath: "/", wsHost: "",
         httpupgradeHost: "", httpupgradePath: "/", xhttpMode: "auto", xhttpHost: "",
-        xhttpPath: "/", xhttpExtra: "", finalMask: "", h2Host: "", h2Path: "/", grpcMode: "gun",
+        xhttpPath: "/", xhttpExtra: "", xdriveService: "google-drive", xdriveFolder: "", xdriveSecrets: "",
+        xdriveExtra: "", finalMask: "", h2Host: "", h2Path: "/", grpcMode: "gun",
         grpcAuth: "", grpcServiceName: "", security: node.security || "none", sni: "",
         fingerprint: "chrome", alpn: "", publicKey: "", shortId: "", spiderX: "", pqv: "", alterId: "0",
         headerType: "none", wgSecretKey: "", wgPublicKey: "", wgPresharedKey: "",
         wgReserved: "", wgLocalAddress: "172.16.0.2/32", hy2ObfsPassword: "",
+        hy2ObfsType: "", hy2MinPacket: "", hy2MaxPacket: "",
         hy2PortHopping: "", hy2HopInterval: "", hy2BandwidthDown: "", hy2BandwidthUp: "",
         hy2Sni: "", proxyUsername: "", proxyPassword: "", ssMethod: "aes-256-gcm",
         masqueHost: "", masquePath: "", masqueHeaders: "", masqueDns: "",
@@ -2578,6 +2752,11 @@ function _populateEditModal(node, isNew = false) {
     document.getElementById('edit-xhttp-host').value = d.xhttpHost;
     document.getElementById('edit-xhttp-path').value = d.xhttpPath;
     document.getElementById('edit-xhttp-extra').value = d.xhttpExtra;
+    // XDRIVE
+    document.getElementById('edit-xdrive-service').value = d.xdriveService || 'google-drive';
+    document.getElementById('edit-xdrive-folder').value = d.xdriveFolder || '';
+    document.getElementById('edit-xdrive-secrets').value = d.xdriveSecrets || '';
+    document.getElementById('edit-xdrive-extra').value = d.xdriveExtra || '';
     // FinalMask — pretty-printed so a multi-layer mask is readable in the textarea
     const fmEl = document.getElementById('edit-finalmask');
     if (fmEl) {
@@ -2596,7 +2775,7 @@ function _populateEditModal(node, isNew = false) {
     document.getElementById('edit-security').value = d.security;
     document.getElementById('edit-sni').value = d.sni;
     document.getElementById('edit-fingerprint').value = d.fingerprint;
-    document.getElementById('edit-alpn').value = d.alpn;
+    _setAlpnSelect('edit-alpn', d.alpn);
     document.getElementById('edit-allowinsecure').checked = !!d.allowInsecure;
     document.getElementById('edit-pcs').value = d.pcs || '';
     document.getElementById('edit-ech').value = d.ech || '';
@@ -2614,7 +2793,13 @@ function _populateEditModal(node, isNew = false) {
     document.getElementById('edit-wg-local-address').value = d.wgLocalAddress;
     document.getElementById('edit-wg-mtu').value = d.wgMTU || 1420;
     // Hysteria2
+    document.getElementById('edit-hy2-obfs-type').value = d.hy2ObfsPassword ? (d.hy2ObfsType === 'gecko' ? 'gecko' : 'salamander') : 'none';
     document.getElementById('edit-hy2-obfs-password').value = d.hy2ObfsPassword;
+    document.getElementById('edit-hy2-min-packet').value = d.hy2MinPacket || '';
+    document.getElementById('edit-hy2-max-packet').value = d.hy2MaxPacket || '';
+    document.getElementById('edit-hy2-ech').value = d.ech || '';
+    document.getElementById('edit-hy2-pcs').value = d.pcs || '';
+    _updateHy2ObfsVisibility();
     document.getElementById('edit-hy2-port-hopping').value = d.hy2PortHopping;
     document.getElementById('edit-hy2-hop-interval').value = d.hy2HopInterval;
     document.getElementById('edit-hy2-bandwidth-down').value = d.hy2BandwidthDown;
@@ -2623,7 +2808,7 @@ function _populateEditModal(node, isNew = false) {
     // MASQUE
     {
         const mqAlpn = String(d.alpn || '');
-        document.getElementById('edit-masque-alpn').value = (/(^|,)h2(,|$)/.test(mqAlpn) && !/h3/.test(mqAlpn)) ? 'h2' : '';
+        _setAlpnSelect('edit-masque-alpn', mqAlpn || 'h3');
         document.getElementById('edit-masque-sni').value = d.sni || '';
         const mqFp = document.getElementById('edit-masque-fp');
         mqFp.value = [...mqFp.options].some(o => o.value === d.fingerprint) ? d.fingerprint : 'chrome';
@@ -2707,6 +2892,18 @@ function updateEditFormVisibility() {
     const sec = document.getElementById('edit-security').value;
     const tcpHeader = document.getElementById('edit-header-type').value;
 
+    // xdrive transport exists only for VLESS (Xray requires VLESS + encryption + mux)
+    const xdOpt = document.querySelector('#edit-network option[value="xdrive"]');
+    if (xdOpt) {
+        const vlessOnly = (currentEditingProtocol === 'vless');
+        xdOpt.disabled = !vlessOnly;
+        xdOpt.hidden = !vlessOnly;
+        if (!vlessOnly && net === 'xdrive') {
+            document.getElementById('edit-network').value = 'tcp';
+            return updateEditFormVisibility();
+        }
+    }
+
     // TCP header-type row: only for tcp (and vmess tcp)
     const showTcpHeaderRow = (net === 'tcp');
     document.getElementById('field-group-header-type').style.display = showTcpHeaderRow ? 'flex' : 'none';
@@ -2718,6 +2915,7 @@ function updateEditFormVisibility() {
     document.getElementById('subfields-ws').style.display = (net === 'ws') ? 'flex' : 'none';
     document.getElementById('subfields-httpupgrade').style.display = (net === 'httpupgrade') ? 'flex' : 'none';
     document.getElementById('subfields-xhttp').style.display = (net === 'xhttp' || net === 'splithttp') ? 'flex' : 'none';
+    document.getElementById('subfields-xdrive').style.display = (net === 'xdrive') ? 'flex' : 'none';
     document.getElementById('subfields-h2').style.display = (net === 'h2' || net === 'http') ? 'flex' : 'none';
     document.getElementById('subfields-grpc').style.display = (net === 'grpc') ? 'flex' : 'none';
 
@@ -2769,6 +2967,15 @@ function _collectEditFormData() {
         xhttpHost: document.getElementById('edit-xhttp-host').value.trim(),
         xhttpPath: document.getElementById('edit-xhttp-path').value.trim() || "/",
         xhttpExtra: document.getElementById('edit-xhttp-extra').value.trim(),
+        // XDRIVE
+        xdriveService: document.getElementById('edit-xdrive-service').value,
+        xdriveFolder: document.getElementById('edit-xdrive-folder').value.trim(),
+        xdriveSecrets: document.getElementById('edit-xdrive-secrets').value.trim(),
+        xdriveExtra: (() => {
+            const raw = (document.getElementById('edit-xdrive-extra')?.value || "").trim();
+            if (!raw) return "";
+            try { return JSON.stringify(JSON.parse(raw)); } catch (e) { return raw; }
+        })(),
         // FinalMask — stored minified; the textarea holds the pretty-printed form
         finalMask: (() => {
             const raw = (document.getElementById('edit-finalmask')?.value || "").trim();
@@ -2806,7 +3013,10 @@ function _collectEditFormData() {
         wgLocalAddress: document.getElementById('edit-wg-local-address').value.trim() || "172.16.0.2/32",
         wgMTU: parseInt(document.getElementById('edit-wg-mtu').value, 10) || 1420,
         // Hysteria2
+        hy2ObfsType: document.getElementById('edit-hy2-obfs-type').value,
         hy2ObfsPassword: document.getElementById('edit-hy2-obfs-password').value.trim(),
+        hy2MinPacket: document.getElementById('edit-hy2-min-packet').value.trim(),
+        hy2MaxPacket: document.getElementById('edit-hy2-max-packet').value.trim(),
         hy2PortHopping: document.getElementById('edit-hy2-port-hopping').value.trim(),
         hy2HopInterval: document.getElementById('edit-hy2-hop-interval').value.trim(),
         hy2BandwidthDown: document.getElementById('edit-hy2-bandwidth-down').value.trim(),
@@ -2841,7 +3051,32 @@ function _collectEditFormData() {
         d.vcn = document.getElementById('edit-masque-vcn').value.trim();
         d.ech = "";
     }
+    if (currentEditingProtocol === 'hysteria2') {
+        // Hysteria2 has its own TLS inputs (the generic Security section is hidden).
+        d.ech = document.getElementById('edit-hy2-ech').value.trim();
+        d.pcs = document.getElementById('edit-hy2-pcs').value.trim();
+        if (d.hy2ObfsType === 'none') {
+            d.hy2ObfsPassword = "";
+            d.hy2MinPacket = "";
+            d.hy2MaxPacket = "";
+        } else if (d.hy2ObfsType !== 'gecko') {
+            d.hy2MinPacket = "";
+            d.hy2MaxPacket = "";
+        }
+    }
     return d;
+}
+
+// Packet-size window only applies to gecko; password only when obfs is on.
+function _updateHy2ObfsVisibility() {
+    const type = document.getElementById('edit-hy2-obfs-type')?.value || 'none';
+    const show = (id, on) => {
+        const el = document.getElementById(id);
+        if (el) el.style.display = on ? 'flex' : 'none';
+    };
+    show('field-hy2-obfs-password', type !== 'none');
+    show('field-hy2-min-packet', type === 'gecko');
+    show('field-hy2-max-packet', type === 'gecko');
 }
 
 function saveEditedNode() {
@@ -3099,28 +3334,110 @@ function _getAllNodeOptions() {
     return options;
 }
 
-function _populateChainSelects() {
+// Hop picker state: one "category:id" key per hop (entry hop first, exit hop last);
+// '' = not chosen yet. The rows are rebuilt from this array by _renderChainHops().
+let _chainHopKeys = [];
+
+function _findNodeByKey(key) {
+    if (!key) return null;
+    for (const cat of Object.keys(profiles)) {
+        const node = profiles[cat]?.nodes?.find(n => `${cat}:${n.id}` === key);
+        if (node) return node;
+    }
+    return null;
+}
+
+function _findKeyByRawUri(rawUri) {
+    if (!rawUri) return '';
+    for (const cat of Object.keys(profiles)) {
+        const node = profiles[cat]?.nodes?.find(n => n.rawUri === rawUri && n.protocol !== 'chain');
+        if (node) return `${cat}:${node.id}`;
+    }
+    return '';
+}
+
+function _renderChainHops() {
+    const box = document.getElementById('chain-hop-list');
+    if (!box) return;
+    box.innerHTML = '';
     const opts = _getAllNodeOptions();
-    ['chain-hop1', 'chain-hop2'].forEach(selId => {
-        const sel = document.getElementById(selId);
-        if (!sel) return;
-        const prev = sel.value;
-        sel.innerHTML = `<option value="">${t('chain_select_node')}</option>`;
+    const n = _chainHopKeys.length;
+
+    _chainHopKeys.forEach((key, i) => {
+        const field = document.createElement('div');
+        field.className = 'edit-item-field';
+
+        const head = document.createElement('div');
+        head.className = 'chain-hop-head';
+        const label = document.createElement('label');
+        label.textContent = (i === 0)
+            ? t('lbl_hop_outer', { n: i + 1 })
+            : (i === n - 1 ? t('lbl_hop_inner', { n: i + 1, prev: i }) : t('lbl_hop_middle', { n: i + 1, prev: i }));
+        head.appendChild(label);
+        if (n > CHAIN_MIN_HOPS) {
+            const rm = document.createElement('button');
+            rm.type = 'button';
+            rm.className = 'chain-hop-remove';
+            rm.textContent = '×';
+            rm.title = t('btn_remove_hop');
+            rm.setAttribute('aria-label', t('btn_remove_hop'));
+            rm.addEventListener('click', () => removeChainHop(i));
+            head.appendChild(rm);
+        }
+        field.appendChild(head);
+
+        const sel = document.createElement('select');
+        const ph = document.createElement('option');
+        ph.value = '';
+        ph.textContent = t('chain_select_node');
+        sel.appendChild(ph);
         opts.forEach(o => {
             const opt = document.createElement('option');
             opt.value = o.value;
             opt.textContent = o.label;
             sel.appendChild(opt);
         });
-        if (prev) sel.value = prev;
+        sel.value = key;
+        if (sel.value !== key) { sel.value = ''; _chainHopKeys[i] = ''; }
+        sel.addEventListener('change', () => { _chainHopKeys[i] = sel.value; });
+        field.appendChild(sel);
+        box.appendChild(field);
+
+        if (i < n - 1) {
+            const arrow = document.createElement('div');
+            arrow.className = 'chain-arrow';
+            arrow.textContent = '↓';
+            box.appendChild(arrow);
+        }
     });
+
+    // [+] adds one more hop after the last one (it becomes the new exit hop)
+    if (n < CHAIN_MAX_HOPS) {
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.className = 'chain-add-hop';
+        add.textContent = t('btn_add_hop');
+        add.addEventListener('click', addChainHop);
+        box.appendChild(add);
+    }
+}
+
+function addChainHop() {
+    if (_chainHopKeys.length >= CHAIN_MAX_HOPS) return;
+    _chainHopKeys.push('');
+    _renderChainHops();
+}
+
+function removeChainHop(index) {
+    if (_chainHopKeys.length <= CHAIN_MIN_HOPS) return;
+    _chainHopKeys.splice(index, 1);
+    _renderChainHops();
 }
 
 function openProxyChainModal() {
-    _populateChainSelects();
+    _chainHopKeys = new Array(CHAIN_MIN_HOPS).fill('');
+    _renderChainHops();
     document.getElementById('chain-name').value = '';
-    document.getElementById('chain-hop1').value = '';
-    document.getElementById('chain-hop2').value = '';
     const modal = document.getElementById('proxy-chain-modal');
     delete modal.dataset.editingId;
     delete modal.dataset.editingCat;
@@ -3136,32 +3453,27 @@ function closeProxyChainModal() {
 }
 
 function saveProxyChain() {
-    const hop1Key = document.getElementById('chain-hop1').value;
-    const hop2Key = document.getElementById('chain-hop2').value;
+    const keys = _chainHopKeys.slice();
 
-    if (!hop1Key || !hop2Key) {
+    // The same node may appear in more than one hop.
+    if (keys.length < CHAIN_MIN_HOPS || keys.some(k => !k)) {
         showToast(t('toast_chain_select_nodes'), 'error');
         return;
     }
-    if (hop1Key === hop2Key) {
-        showToast(t('toast_chain_same_node'), 'error');
-        return;
-    }
 
-    const [cat1, id1] = hop1Key.split(':');
-    const [cat2, id2] = hop2Key.split(':');
-    const hop1Node = profiles[cat1]?.nodes?.find(n => n.id === id1);
-    const hop2Node = profiles[cat2]?.nodes?.find(n => n.id === id2);
-    if (!hop1Node || !hop2Node) return;
+    const hopNodes = keys.map(_findNodeByKey);
+    if (hopNodes.some(n => !n)) return;
 
     // Chain nodes cannot be used as hops inside another chain
-    if (hop1Node.protocol === 'chain' || hop2Node.protocol === 'chain') {
+    if (hopNodes.some(n => n.protocol === 'chain')) {
         showToast(t('toast_chain_no_chain_hop'), 'error');
         return;
     }
 
+    const exitNode = hopNodes[hopNodes.length - 1];
     const chainName = document.getElementById('chain-name').value.trim()
-        || `${hop1Node.name || hop1Node.address} → ${hop2Node.name || hop2Node.address}`;
+        || hopNodes.map(n => n.name || n.address).join(' → ');
+    const chainUri = buildChainUri(hopNodes.map(n => n.rawUri));
 
     // Store chain as a synthetic node in Manual category
     if (!profiles['Manual']) profiles['Manual'] = { url: null, nodes: [] };
@@ -3174,11 +3486,11 @@ function saveProxyChain() {
         id: editingId || Math.random().toString(36).substr(2, 9),
         name: chainName,
         protocol: 'chain',
-        address: hop2Node.address,
-        port: hop2Node.port,
+        address: exitNode.address,
+        port: exitNode.port,
         uuid: '',
         security: '',
-        rawUri: `chain://localhost/?hop1=${encodeURIComponent(hop1Node.rawUri)}&hop2=${encodeURIComponent(hop2Node.rawUri)}`
+        rawUri: chainUri
     };
 
     if (editingId && editingCat) {
@@ -3206,30 +3518,11 @@ function openProxyChainEditModal(event, category, id) {
     const node = profiles[category]?.nodes?.find(n => n.id === id);
     if (!node || node.protocol !== 'chain') return;
 
-    _populateChainSelects();
-
-    // Pre-fill the modal with existing chain data
+    // Pre-fill the modal with the existing hops (any number, at least 2 rows)
     document.getElementById('chain-name').value = node.name || '';
-
-    // Parse hop URIs out of rawUri to match selects
-    try {
-        const fakeRawUri = node.rawUri.replace(/^chain:\/\//i, 'https://');
-        const u = new URL(fakeRawUri);
-        const hop1Uri = u.searchParams.get('hop1') || '';
-        const hop2Uri = u.searchParams.get('hop2') || '';
-
-        // Match URIs back to category:id keys
-        const opts = _getAllNodeOptions();
-        let hop1Key = '', hop2Key = '';
-        Object.keys(profiles).forEach(cat => {
-            profiles[cat]?.nodes?.forEach(n => {
-                if (n.rawUri === hop1Uri) hop1Key = `${cat}:${n.id}`;
-                if (n.rawUri === hop2Uri) hop2Key = `${cat}:${n.id}`;
-            });
-        });
-        document.getElementById('chain-hop1').value = hop1Key;
-        document.getElementById('chain-hop2').value = hop2Key;
-    } catch(e) {}
+    _chainHopKeys = parseChainHops(node.rawUri).map(_findKeyByRawUri);
+    while (_chainHopKeys.length < CHAIN_MIN_HOPS) _chainHopKeys.push('');
+    _renderChainHops();
 
     // Store editing context on the modal element
     document.getElementById('proxy-chain-modal').dataset.editingId = id;
@@ -3745,7 +4038,6 @@ function bindSettingsToFormView() {
     document.getElementById('set-dnsviaproxy').checked = advSettings.dnsViaProxy !== false;
     // Default ON: settings saved by older versions have no value.
     document.getElementById('set-hijackdns').checked = advSettings.hijackDns === true;
-    document.getElementById('set-pinned-cert').value = advSettings.pinnedPeerCertSha256 || "";
 
     // DNS engine options
     document.getElementById('set-dns-disablecache').checked = advSettings.dnsDisableCache === true;
@@ -3800,7 +4092,6 @@ function saveAdvancedSettingsForm(isLangOnly = false) {    advSettings.loglevel 
     }
     advSettings.dnsViaProxy = document.getElementById('set-dnsviaproxy').checked;
     advSettings.hijackDns = document.getElementById('set-hijackdns').checked;
-    advSettings.pinnedPeerCertSha256 = document.getElementById('set-pinned-cert').value.trim();
 
     // DNS engine options
     advSettings.dnsDisableCache = document.getElementById('set-dns-disablecache').checked;
@@ -4264,16 +4555,21 @@ function renderTriggerRules() {
         info.appendChild(name);
         const meta = document.createElement('div');
         meta.className = 'routing-rule-meta';
-        meta.textContent = `${_triggerConditionLabel(rule)} → ${_triggerTargetLabel(rule)}`;
+        meta.textContent = _triggerConditionLabel(rule);
         info.appendChild(meta);
-        const badge = document.createElement('span');
+        // Route line: what the rule runs when its condition holds.
         const missing = rule.target === 'node' && rule.action === 'start' && !_resolveTriggerNode(rule);
-        badge.className = 'routing-rule-outbound-badge '
-            + (rule.action === 'stop' ? 'tag-block' : (missing ? 'tag-node tag-missing' : 'tag-proxy'));
-        badge.textContent = rule.id === activeRule
-            ? t('trigger_badge_running')
-            : (rule.id === matchRule ? t('trigger_badge_matches') : (rule.action === 'stop' ? 'STOP' : 'START'));
-        info.appendChild(badge);
+        const route = document.createElement('div');
+        route.className = 'trigger-rule-route'
+            + (rule.action === 'stop' ? ' is-stop' : '') + (missing ? ' is-missing' : '');
+        route.textContent = `→ ${_triggerTargetLabel(rule)}`;
+        info.appendChild(route);
+        if (rule.id === activeRule || rule.id === matchRule) {
+            const badge = document.createElement('span');
+            badge.className = 'trigger-rule-state' + (rule.id === activeRule ? ' is-running' : '');
+            badge.textContent = rule.id === activeRule ? t('trigger_badge_running') : t('trigger_badge_matches');
+            info.appendChild(badge);
+        }
         row.appendChild(info);
 
         const actions = document.createElement('div');
@@ -4832,6 +5128,8 @@ function _summarizeRoutingRule(rule) {
     if (rule.domain && rule.domain.trim()) parts.push(`domain: ${rule.domain.trim()}`);
     if (rule.ip && rule.ip.trim()) parts.push(`ip: ${rule.ip.trim()}`);
     if (rule.port && String(rule.port).trim()) parts.push(`port: ${String(rule.port).trim()}`);
+    if (rule.sourceIP && String(rule.sourceIP).trim()) parts.push(`sourceIP: ${String(rule.sourceIP).trim()}`);
+    if (rule.sourcePort && String(rule.sourcePort).trim()) parts.push(`sourcePort: ${String(rule.sourcePort).trim()}`);
     if (rule.protocol && rule.protocol.trim()) parts.push(`protocol: [${rule.protocol.trim()}]`);
     if (rule.network && rule.network.trim()) parts.push(`network: [${rule.network.trim()}]`);
     return parts.join('  ·  ') || t('rule_no_conditions');
@@ -5017,6 +5315,8 @@ function openAddRoutingRuleModal() {
     document.getElementById('rule-domain').value = '';
     document.getElementById('rule-ip').value = '';
     document.getElementById('rule-port').value = '';
+    document.getElementById('rule-source-ip').value = '';
+    document.getElementById('rule-source-port').value = '';
     document.getElementById('rule-protocol').value = '';
     document.getElementById('rule-network').value = '';
     _populateRuleOutboundSelect('proxy');
@@ -5034,6 +5334,8 @@ function editRoutingRule(index) {
     document.getElementById('rule-domain').value = rule.domain || '';
     document.getElementById('rule-ip').value = rule.ip || '';
     document.getElementById('rule-port').value = rule.port || '';
+    document.getElementById('rule-source-ip').value = rule.sourceIP || '';
+    document.getElementById('rule-source-port').value = rule.sourcePort || '';
     document.getElementById('rule-protocol').value = rule.protocol || '';
     document.getElementById('rule-network').value = rule.network || '';
     _populateRuleOutboundSelect(rule.outboundTag || 'proxy');
@@ -5049,9 +5351,11 @@ function saveRoutingRule() {
     const domain = document.getElementById('rule-domain').value.trim();
     const ip = document.getElementById('rule-ip').value.trim();
     const port = document.getElementById('rule-port').value.trim();
+    const sourceIP = document.getElementById('rule-source-ip').value.trim();
+    const sourcePort = document.getElementById('rule-source-port').value.trim();
     const protocol = document.getElementById('rule-protocol').value.trim();
 
-    if (!domain && !ip && !port && !protocol) {
+    if (!domain && !ip && !port && !sourceIP && !sourcePort && !protocol) {
         showToast(t('toast_rule_needs_condition'), 'error');
         return;
     }
@@ -5062,6 +5366,8 @@ function saveRoutingRule() {
         domain,
         ip,
         port,
+        sourceIP,
+        sourcePort,
         protocol,
         network: document.getElementById('rule-network').value,
         outboundTag: document.getElementById('rule-outbound').value,
@@ -5248,6 +5554,9 @@ function importRoutingRulesFromJson() {
         domain: _rtToCsv(raw.domain),
         ip: _rtToCsv(raw.ip),
         port: raw.port !== undefined && raw.port !== null ? String(raw.port) : '',
+        // Xray calls the source address list "source"; "sourceIP" is accepted too
+        sourceIP: _rtToCsv(raw.sourceIP !== undefined ? raw.sourceIP : raw.source),
+        sourcePort: raw.sourcePort !== undefined && raw.sourcePort !== null ? String(raw.sourcePort) : '',
         protocol: _rtToCsv(raw.protocol),
         network: raw.network || '',
         outboundTag: String(raw.outboundTag || 'proxy'),
@@ -5278,6 +5587,9 @@ function exportRoutingRulesToClipboard() {
         const ip = _rtSplitCsv(rule.ip);
         if (ip.length) obj.ip = ip;
         if (rule.port && String(rule.port).trim()) obj.port = String(rule.port).trim();
+        const sourceIP = _rtSplitCsv(rule.sourceIP);
+        if (sourceIP.length) obj.sourceIP = sourceIP;
+        if (rule.sourcePort && String(rule.sourcePort).trim()) obj.sourcePort = String(rule.sourcePort).trim();
         const protocol = _rtSplitCsv(rule.protocol);
         if (protocol.length) obj.protocol = protocol;
         if (rule.network && String(rule.network).trim()) obj.network = rule.network.trim();
@@ -5388,6 +5700,12 @@ function _buildXrayTestInbound(node, slot) {
         protocol: "socks",
         settings: { auth: "noauth", udp: true }
     }, ...plainTunnels];
+    // The probe only needs to reach the node: the user's (possibly huge) custom hosts list is
+    // dropped and only the built-in resolver pins stay. The probe script passes the whole config
+    // to `sh -c` as ONE argument, which fails outright beyond ~128 KB.
+    if (xrayConfigObj.dns && typeof xrayConfigObj.dns === 'object') {
+        xrayConfigObj.dns.hosts = { ...DEFAULT_DNS_HOSTS };
+    }
     return { testIp, testPort, tmpFile, configB64: utoa(JSON.stringify(xrayConfigObj)) };
 }
 
@@ -6208,7 +6526,11 @@ function initHostsFileIfNeeded(rawFromDisk, callback) {
 function persistHostsEntries(callback) {
     const text = serializeHostsFile(hostsEntries);
     hostsFileText = text;
-    writeFileB64(HOSTS_FILE, text, callback);
+    writeFileB64(HOSTS_FILE, text, (out, err, errno) => {
+        // A failed write used to pass silently, and the next reload then showed an empty file.
+        if (errno) showToast(t('toast_hosts_write_failed'), 'error');
+        if (callback) callback(out, err, errno);
+    });
 }
 
 // Re-reads HOSTS_FILE from disk and pushes it into config.json — for when

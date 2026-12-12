@@ -228,7 +228,7 @@ LAN_BYPASS_V4="
 #
 # FakeDNS pools must never be bypassed: the addresses Xray hands out for
 # fake DNS answers have to enter the tun so Xray can map them back to a
-# domain. Neither pool (198.18.0.0/15 and 2001:2::/48, see FAKEDNS_POOL_V4/V6
+# domain. Neither pool (198.19.0.0/16 and 2001:2::/48, see FAKEDNS_POOL_V4/V6
 # in helper.js) overlaps any entry of these lists, so nothing has to be carved
 # out and all ULA space is the single entry fc00::/7. If a pool in helper.js
 # ever changes, check it against these lists again.

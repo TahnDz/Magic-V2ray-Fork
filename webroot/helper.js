@@ -1,3 +1,15 @@
+// Happy Eyeballs (RFC 8305) for freedom outbounds ("proxy" in no-proxy mode
+// and "direct"). When a domain resolves to several IPs (UseIP), Xray races
+// IPv4/IPv6 connection attempts instead of waiting for each one to time out.
+//   interleave       - alternate address families every N addresses
+//   maxConcurrentTry - max simultaneous connection attempts
+//   tryDelayMs       - delay before starting the next attempt
+const FREEDOM_HAPPY_EYEBALLS = {
+    interleave: 2,
+    maxConcurrentTry: 4,
+    tryDelayMs: 250
+};
+
 // Preset DNS "hosts" overrides for well-known DoH/DoT resolver hostnames and
 // the googleapis.cn mainland mirror. Xray resolves these itself before
 // querying upstream, so pinning them here avoids resolver loops (a DoH
@@ -23,8 +35,6 @@ const DEFAULT_DNS_HOSTS = {
     "dns.quad9.net": ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"],
     "dns.sb": ["45.11.45.11", "185.222.222.222", "2a09::", "2a11::"],
     "common.dot.dns.yandex.net": ["77.88.8.8", "77.88.8.1", "2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff"],
-    "l0tl6ub9be.cloudflare-gateway.com": ["172.67.168.158", "64:ff9b::ac43:a89e" /* Need NAT64 */], // DoH DNS for VNPT
-    "exkckr7pkk.cloudflare-gateway.com": ["162.159.141.236", "172.66.1.232", "2606:4700:7::1e4", "2a06:98c1:58::1e4"], // DoH DNS for Viettel, Mobifone, VNPT
 };
 
 // ===== Custom DNS hosts =====
@@ -162,12 +172,25 @@ function mergeDnsHosts(base, custom) {
 // Hosts tab's own file (HOSTS_FILE, real /etc/hosts syntax) — main.js
 // keeps the small in-memory `hostsFileText` cache in sync with disk on
 // every write, so generation here can stay synchronous.
+// Parsing + merging a large hosts file is expensive and this runs for every generated
+// config (connect, reload, every node probe), so the result is memoised on the exact hosts
+// text. Callers get a shallow copy: they add/delete keys (system-DNS pinning), never the
+// cached object.
+let _dnsHostsMemo = { text: null, legacy: null, merged: null };
 function buildDnsHosts(settings) {
     try {
-        const hosts = (typeof hostsFileText !== 'undefined' && hostsFileText)
+        const hasFile = (typeof hostsFileText !== 'undefined' && hostsFileText);
+        const legacy = hasFile ? null : (settings && settings.customHosts);
+        if (_dnsHostsMemo.merged && _dnsHostsMemo.text === (hasFile ? hostsFileText : null)
+            && _dnsHostsMemo.legacy === (legacy || null)) {
+            return { ..._dnsHostsMemo.merged };
+        }
+        const hosts = hasFile
             ? parseStandardHostsFile(hostsFileText)
-            : parseCustomHosts(settings && settings.customHosts).hosts; // pre-migration fallback
-        return mergeDnsHosts(DEFAULT_DNS_HOSTS, hosts);
+            : parseCustomHosts(legacy).hosts; // pre-migration fallback
+        const merged = mergeDnsHosts(DEFAULT_DNS_HOSTS, hosts);
+        _dnsHostsMemo = { text: hasFile ? hostsFileText : null, legacy: legacy || null, merged };
+        return { ...merged };
     } catch (e) {
         return { ...DEFAULT_DNS_HOSTS };
     }
@@ -184,6 +207,35 @@ function buildDnsHosts(settings) {
 // equivalent in real hosts syntax, so the tab that edits a real hosts file
 // doesn't offer it.
 
+// A big imported hosts list (ad-block lists, other tools' exports) nearly always contains
+// junk: IPv6 zone ids ("fe80::1%lo0"), IP literals used as a "hostname" ("0.0.0.0 0.0.0.0"),
+// labels with illegal characters, over-long names. Xray refuses the WHOLE config when one
+// dns.hosts entry is malformed, so the core would not start at all. Such lines are skipped
+// here instead (parse side) and again when dns.hosts is built.
+const HOSTS_NAME_RE = /^(?=.{1,253}$)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$/;
+
+function isUsableHostsKey(key) {
+    const k = String(key || '');
+    if (!k) return false;
+    const m = k.match(HOSTS_KEY_PREFIX_RE);
+    if (m) {
+        const prefix = m[0].toLowerCase();
+        const rest = k.slice(m[0].length);
+        if (!rest) return false;
+        if (prefix === 'regexp:') {
+            try { new RegExp(rest); return true; } catch (e) { return false; }
+        }
+        if (prefix === 'geosite:' || prefix === 'ext:') return true;
+        return HOSTS_NAME_RE.test(rest);
+    }
+    return HOSTS_NAME_RE.test(k) && !isIpAddr(k);
+}
+
+// IP usable as a dns.hosts value: plain v4/v6, no "%zone" suffix.
+function isUsableHostsIp(ip) {
+    return typeof ip === 'string' && ip.indexOf('%') === -1 && isIpAddr(ip);
+}
+
 // Parses a whole hosts-file text into { hostname: [ip, ip, ...] } for
 // dns.hosts generation. Comment-only and blank lines are skipped; a
 // trailing "# ..." on a data line is stripped first. A line whose first
@@ -197,12 +249,13 @@ function parseStandardHostsFile(text) {
         const parts = line.split(/\s+/).filter(Boolean);
         if (parts.length < 2) return;
         const ip = parts[0];
-        if (!isIpAddr(ip)) return;
+        if (!isUsableHostsIp(ip)) return;
         for (const name of parts.slice(1)) {
             const key = normalizeHostKey(name);
-            if (!key) continue;
-            const prev = Array.isArray(hosts[key]) ? hosts[key] : [];
-            hosts[key] = [...new Set([...prev, ip])];
+            if (!key || !isUsableHostsKey(key)) continue;
+            const prev = hosts[key];
+            if (!Array.isArray(prev)) hosts[key] = [ip];
+            else if (!prev.includes(ip)) prev.push(ip);
         }
     });
     return hosts;
@@ -216,8 +269,8 @@ function parseStandardHostsDataLine(line) {
     const parts = clean.split(/\s+/).filter(Boolean);
     if (parts.length < 2) return null;
     const ip = parts[0];
-    if (!isIpAddr(ip)) return null;
-    const hostnames = parts.slice(1).map(normalizeHostKey).filter(Boolean);
+    if (!isUsableHostsIp(ip)) return null;
+    const hostnames = parts.slice(1).map(normalizeHostKey).filter(k => k && isUsableHostsKey(k));
     if (!hostnames.length) return null;
     return { ip, hostnames };
 }
@@ -252,9 +305,8 @@ function serializeHostsFile(entries) {
 }
 
 const LEGACY_DNS = [
-    "https://1.1.1.1/dns-query", // DoH DNS for Cloudflare
-    "https+local://l0tl6ub9be.cloudflare-gateway.com/dns-query", // DoH DNS for VNPT
-    "https+local://exkckr7pkk.cloudflare-gateway.com/dns-query", // DoH DNS for Viettel, Mobifone, VNPT
+    "https://one.one.one.one/dns-query", // DoH DNS for Cloudflare
+    "https://dns.google/dns-query", // DoH DNS for Google
 ]
 
 // FakeDNS address pools. The IPv6 pool is only added when IPv6 is enabled
@@ -265,7 +317,7 @@ const LEGACY_DNS = [
 // access devices on your local network" prompt the way an fc00::/7-based
 // pool did. Neither range needs (or gets) a LAN-bypass carve-out in
 // service.sh, since neither is in LAN_BYPASS_V4/V6 to begin with.
-const FAKEDNS_POOL_V4 = "198.18.0.0/15";
+const FAKEDNS_POOL_V4 = "198.19.0.0/16";
 const FAKEDNS_POOL_V6 = "2001:2::/48";
 
 // dns.fakedns entries for the current settings.
@@ -316,7 +368,13 @@ function tryDecodeBase64(str) {
 
 function utoa(str) {
     const bytes = new TextEncoder().encode(str);
-    const binString = String.fromCodePoint(...bytes);
+    // Spreading every byte into one fromCodePoint() call throws RangeError (too many
+    // arguments) beyond ~100 KB: a large hosts import then failed to be written and
+    // vanished on reload. Convert in chunks instead.
+    let binString = '';
+    for (let i = 0; i < bytes.length; i += 8192) {
+        binString += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    }
     return btoa(binString);
 }
 
@@ -449,6 +507,42 @@ function _pinPlainTransportHost(ss, host, port) {
     }
 }
 
+// ===========================================================================
+// Proxy chain URI
+//
+//   chain://localhost/?hopList=<urlencode(JSON array of node URIs)>
+//   e.g. hopList = ["vless://...", "vmess://...", "socks://...", ...]
+//
+// hopList[0] is the entry hop (dialed directly from this device), the last item
+// is the exit hop; every hop is tunneled through the previous one. Any number of
+// hops >= 2 is allowed. The old 2-hop form (?hop1=...&hop2=...) is still read.
+// ===========================================================================
+const CHAIN_MIN_HOPS = 2;
+const CHAIN_MAX_HOPS = 16;
+
+// Returns the hop URIs of a chain:// URI as an array of trimmed strings
+// ([] when the string is not a chain URI or cannot be parsed).
+function parseChainHops(uri) {
+    uri = String(uri || '').trim();
+    if (!/^chain:\/\//i.test(uri)) return [];
+    try {
+        const q = new URL(uri.replace(/^chain:\/\//i, 'https://')).searchParams;
+        const raw = q.get('hopList');
+        if (raw !== null) {
+            const arr = JSON.parse(raw);
+            return Array.isArray(arr) ? arr.map(x => String(x == null ? '' : x).trim()) : [];
+        }
+        // Legacy 2-hop form.
+        return [(q.get('hop1') || '').trim(), (q.get('hop2') || '').trim()];
+    } catch (e) {
+        return [];
+    }
+}
+
+function buildChainUri(hops) {
+    return 'chain://localhost/?hopList=' + encodeURIComponent(JSON.stringify(hops));
+}
+
 // True for a vless:// URI (or a chain:// with a vless hop) that has neither
 // TLS/REALITY nor VLESS Encryption — i.e. the data crosses the network in
 // plaintext. Same defaults as convert_uri_to_xray_json(): a missing
@@ -458,12 +552,29 @@ function isPlainVlessUri(uri) {
     uri = String(uri || '').trim();
     try {
         if (/^chain:\/\//i.test(uri)) {
-            const q = new URL(uri.replace(/^chain:\/\//i, 'https://')).searchParams;
-            return isPlainVlessUri(q.get('hop1') || '') || isPlainVlessUri(q.get('hop2') || '');
+            return parseChainHops(uri).some(hop => isPlainVlessUri(hop));
         }
         if (!/^vless:\/\//i.test(uri)) return false;
         const q = new URL(normalizeUriIPv6Host(uri).replace(/^vless:\/\//i, 'https://')).searchParams;
         return (q.get('security') || 'none') === 'none' && (q.get('encryption') || 'none') === 'none';
+    } catch (e) {
+        return false;
+    }
+}
+
+// True for a trojan:// URI (or a chain:// with a trojan hop) without TLS.
+// Trojan has no encryption of its own, so such a node sends everything in
+// plaintext. Used by the UI to warn before connecting. (Official Xray-core
+// only accepts plaintext Trojan towards a private / loopback address.)
+function isPlainTrojanUri(uri) {
+    uri = String(uri || '').trim();
+    try {
+        if (/^chain:\/\//i.test(uri)) {
+            return parseChainHops(uri).some(hop => isPlainTrojanUri(hop));
+        }
+        if (!/^trojan:\/\//i.test(uri)) return false;
+        const q = new URL(normalizeUriIPv6Host(uri).replace(/^trojan:\/\//i, 'https://')).searchParams;
+        return (q.get('security') || 'none') === 'none';
     } catch (e) {
         return false;
     }
@@ -562,69 +673,75 @@ function relocatePlainVlessPool(cfg, block) {
 }
 
 /**
- * Build an Xray config for a 2-hop proxy chain.
+ * Build an Xray config for an N-hop proxy chain (N >= 2).
  *
  * Data flow:
- *   Client → [proxy-hop1 outbound] → Hop1 server → [proxy-hop2 outbound] → Hop2 server → Internet
+ *   Client → [proxy-hop1] → Hop1 server → [proxy-hop2] → Hop2 server → … → [proxy] → HopN server → Internet
  *
  * Xray mechanism: dialerProxy
- *   - proxy-hop2 has  sockopt.dialerProxy = "proxy-hop1"
- *     → its TCP/UDP connection is made *through* the hop1 outbound
- *   - proxy-hop1 has  sockopt.dialerProxy = "direct"   (normal behaviour)
+ *   - hop 1 has  sockopt.dialerProxy = "direct"        (normal behaviour)
+ *   - hop k has  sockopt.dialerProxy = <tag of hop k-1> → its TCP/UDP connection is made
+ *     *through* the previous hop's outbound
  *
+ * Tags: hop 1..N-1 are "proxy-hop1" .. "proxy-hop<N-1>", the last (exit) hop is "proxy".
  * The resulting outbounds array is:
- *   [ proxy-hop2 (tagged "proxy"),  proxy-hop1 (tagged "proxy-hop1"),  freedom "direct" ]
+ *   [ proxy (hop N), proxy-hop<N-1>, ..., proxy-hop1, freedom "direct", ... ]
  *
- * The routing rule sends all traffic to "proxy" (hop2), which in turn
- * dials through hop1 automatically.
+ * The routing rule sends all traffic to "proxy" (the exit hop), which in turn
+ * dials through the earlier hops automatically.
  */
-function convert_chain_uris_to_xray_json(hop1Uri, hop2Uri, optional_settings) {
-    // Parse each hop individually — reuse existing single-URI logic
+function convert_chain_hops_to_xray_json(hops, optional_settings) {
+    if (!Array.isArray(hops) || hops.length < CHAIN_MIN_HOPS) {
+        return JSON.stringify({ error: "A proxy chain needs at least " + CHAIN_MIN_HOPS + " hops" }, null, 2);
+    }
+    if (hops.length > CHAIN_MAX_HOPS) {
+        return JSON.stringify({ error: "A proxy chain supports at most " + CHAIN_MAX_HOPS + " hops" }, null, 2);
+    }
+
+    // Parse each hop individually — reuse existing single-URI logic.
     // Defer the plaintext-VLESS pool pass: it runs once below, on the merged
     // config, after the hop sockopts (dialerProxy) are final.
-    let hop1ConfigStr, hop2ConfigStr;
+    const configs = [];
     _plainVlessDefer++;
     try {
-        hop1ConfigStr = convert_uri_to_xray_json(hop1Uri, optional_settings);
-        hop2ConfigStr = convert_uri_to_xray_json(hop2Uri, optional_settings);
+        for (let i = 0; i < hops.length; i++) {
+            const uri = String(hops[i] || '').trim();
+            if (!uri) return JSON.stringify({ error: "Hop " + (i + 1) + " is empty" }, null, 2);
+            if (/^chain:\/\//i.test(uri)) {
+                return JSON.stringify({ error: "Hop " + (i + 1) + ": a proxy chain cannot be used as a hop" }, null, 2);
+            }
+            const str = convert_uri_to_xray_json(uri, optional_settings);
+            let cfg;
+            try { cfg = JSON.parse(str); } catch (e) { return str; }
+            if (cfg.error) return str;
+            if (!Array.isArray(cfg.outbounds) || !cfg.outbounds[0]) {
+                return JSON.stringify({ error: "Hop " + (i + 1) + " has no outbound" }, null, 2);
+            }
+            configs.push(cfg);
+        }
     } finally {
         _plainVlessDefer--;
     }
 
-    let hop1Config, hop2Config;
-    try { hop1Config = JSON.parse(hop1ConfigStr); } catch(e) { return hop1ConfigStr; }
-    try { hop2Config = JSON.parse(hop2ConfigStr); } catch(e) { return hop2ConfigStr; }
-
-    if (hop1Config.error) return hop1ConfigStr;
-    if (hop2Config.error) return hop2ConfigStr;
-
     // Extract the outbound objects parsed by convert_uri_to_xray_json
     // (first element is always the proxy outbound)
-    const hop1Out = hop1Config.outbounds[0];
-    const hop2Out = hop2Config.outbounds[0];
+    const outs = configs.map(c => c.outbounds[0]);
+    const last = outs.length - 1;
+    outs.forEach((o, i) => {
+        o.tag = (i === last) ? "proxy" : "proxy-hop" + (i + 1);
+        o.streamSettings = o.streamSettings || {};
+        o.streamSettings.sockopt = o.streamSettings.sockopt || {};
+        o.streamSettings.sockopt.mark = 255;
+        // Hop 1 dials the internet directly; hop k dials through hop k-1.
+        o.streamSettings.sockopt.dialerProxy = (i === 0) ? "direct" : outs[i - 1].tag;
+    });
 
-    // Tag the two hops distinctly
-    hop1Out.tag = "proxy-hop1";
-    hop2Out.tag = "proxy";
-
-    // Hop1 dials directly to the internet
-    hop1Out.streamSettings = hop1Out.streamSettings || {};
-    hop1Out.streamSettings.sockopt = hop1Out.streamSettings.sockopt || {};
-    hop1Out.streamSettings.sockopt.mark = 255;
-    hop1Out.streamSettings.sockopt.dialerProxy = "direct";
-
-    // Hop2 dials through hop1
-    hop2Out.streamSettings = hop2Out.streamSettings || {};
-    hop2Out.streamSettings.sockopt = hop2Out.streamSettings.sockopt || {};
-    hop2Out.streamSettings.sockopt.mark = 255;
-    hop2Out.streamSettings.sockopt.dialerProxy = "proxy-hop1";
-
-    // Base the final config on hop2's full config (log/dns/inbounds/routing
-    // are identical between the two single-hop conversions since both were
-    // built from the same optional_settings) and swap in the two-hop
-    // outbound chain ahead of hop2's own direct/block outbounds.
-    const finalConfig = hop2Config;
-    finalConfig.outbounds = [hop2Out, hop1Out, ...hop2Config.outbounds.slice(1)];
+    // Base the final config on the exit hop's full config (log/dns/inbounds/routing
+    // are identical between the single-hop conversions since all were built from
+    // the same optional_settings) and swap in the multi-hop outbound chain ahead of
+    // its own direct/block outbounds.
+    const finalConfig = configs[last];
+    finalConfig.outbounds = [...outs.slice().reverse(), ...finalConfig.outbounds.slice(1)];
 
     if (_plainVlessDefer === 0 && !(optional_settings && optional_settings.plainVlessTunnel === false)) {
         applyPlainVlessLoopback(finalConfig);
@@ -633,9 +750,32 @@ function convert_chain_uris_to_xray_json(hop1Uri, hop2Uri, optional_settings) {
     return JSON.stringify(finalConfig, null, 2);
 }
 
+// Kept for older callers: the 2-hop form.
+function convert_chain_uris_to_xray_json(hop1Uri, hop2Uri, optional_settings) {
+    return convert_chain_hops_to_xray_json([hop1Uri, hop2Uri], optional_settings);
+}
+
+// Converts a chain:// URI into its outbounds, exit hop first, with the exit hop
+// tagged `tag` and the earlier hops tagged hopTagFn(k) (k = 0 for the entry hop).
+// Every dialerProxy is re-pointed at the new tags so several chains (or the active
+// chain) never collide. Returns null when the chain cannot be converted.
+function _chainTaggedOutbounds(rawUri, tag, hopTagFn, inner) {
+    const hops = parseChainHops(rawUri);
+    const cfg = JSON.parse(convert_chain_hops_to_xray_json(hops, inner));
+    if (cfg.error) return null;
+    const n = hops.length;
+    const chainOuts = cfg.outbounds.slice(0, n).reverse(); // entry ... exit
+    chainOuts.forEach((o, i) => {
+        o.tag = (i === n - 1) ? tag : hopTagFn(i);
+        o.streamSettings.sockopt.dialerProxy = (i === 0) ? "direct" : chainOuts[i - 1].tag;
+    });
+    return chainOuts.slice().reverse();
+}
+
 // Converts the user-editable Routing Settings list (advSettings.routingRules)
-// into Xray "field" routing rule objects. Only domain/ip matching is supported
-// (no process/package name yet). Disabled rules are skipped entirely.
+// into Xray "field" routing rule objects: domain / ip / port / source (sourceIP) /
+// sourcePort / protocol / network (no process/package name yet). Disabled rules
+// are skipped entirely.
 //
 // outboundTag is either a built-in (proxy / direct / block) or the remark
 // (display name) of a saved node. Node remarks are resolved through
@@ -678,10 +818,14 @@ function _buildCustomRoutingRules(routingRules, nodeTagByRemark, balancerTagById
             const domain = splitCsv(r.domain);
             const ip = splitCsv(r.ip);
             const protocol = splitCsv(r.protocol);
+            const sourceIP = splitCsv(r.sourceIP);
 
             if (domain.length) rule.domain = domain;
             if (ip.length) rule.ip = ip;
             if (r.port && String(r.port).trim()) rule.port = String(r.port).trim();
+            // Where the connection comes from (Xray: "source" = IPs / CIDRs, "sourcePort" = port or range).
+            if (sourceIP.length) rule.source = sourceIP;
+            if (r.sourcePort && String(r.sourcePort).trim()) rule.sourcePort = String(r.sourcePort).trim();
             if (r.network && String(r.network).trim()) rule.network = String(r.network).trim();
             if (protocol.length) rule.protocol = protocol;
             if (balancerTag) rule.balancerTag = balancerTag;
@@ -692,7 +836,7 @@ function _buildCustomRoutingRules(routingRules, nodeTagByRemark, balancerTagById
         .filter(Boolean)
         // A rule with no matching conditions at all would be a no-op (or worse,
         // an accidental catch-all) — drop it defensively.
-        .filter(rule => rule.domain || rule.ip || rule.port || rule.protocol);
+        .filter(rule => rule.domain || rule.ip || rule.port || rule.protocol || rule.source || rule.sourcePort);
 }
 
 // Builds the extra outbounds needed by routing rules whose outboundTag is a
@@ -700,8 +844,8 @@ function _buildCustomRoutingRules(routingRules, nodeTagByRemark, balancerTagById
 // UI fills in (helper.js has no access to the saved profiles); only remarks
 // actually used by an enabled rule are converted. Each node is converted with
 // the same settings as the main proxy (mux/fragment/...), minus the custom
-// routing rules - that also prevents recursion. Chain nodes contribute both
-// hops. Returns { outbounds, tagByRemark }.
+// routing rules - that also prevents recursion. Chain nodes contribute all
+// their hops. Returns { outbounds, tagByRemark }.
 function _buildRuleNodeOutbounds(settings) {
     const result = { outbounds: [], tagByRemark: {} };
     const uris = settings && settings.routeNodeUris;
@@ -724,18 +868,10 @@ function _buildRuleNodeOutbounds(settings) {
         try {
             let cfg, outs;
             if (/^chain:\/\//i.test(rawUri)) {
-                const u = new URL(rawUri.replace(/^chain:\/\//i, 'https://'));
-                cfg = JSON.parse(convert_chain_uris_to_xray_json(
-                    u.searchParams.get('hop1') || '', u.searchParams.get('hop2') || '', inner));
-                if (cfg.error) return;
-                // [hop2 ("proxy"), hop1 ("proxy-hop1"), ...] -> retag both so
+                // Exit hop -> `tag`, earlier hops -> `tag-hop1`, `tag-hop2`, ... so
                 // several chain nodes (or the active chain) never collide.
-                const hop2 = cfg.outbounds[0];
-                const hop1 = cfg.outbounds[1];
-                hop2.tag = tag;
-                hop1.tag = tag + "-hop1";
-                hop2.streamSettings.sockopt.dialerProxy = hop1.tag;
-                outs = [hop2, hop1];
+                outs = _chainTaggedOutbounds(rawUri, tag, k => tag + "-hop" + (k + 1), inner);
+                if (!outs) return;
             } else {
                 cfg = JSON.parse(convert_uri_to_xray_json(rawUri, inner));
                 if (cfg.error || !Array.isArray(cfg.outbounds) || !cfg.outbounds[0]) return;
@@ -767,13 +903,13 @@ function _buildRuleNodeOutbounds(settings) {
 //
 // Member outbounds are tagged `pg-<id>-<n>` and the balancer selector is the
 // prefix `pg-<id>-`. Xray matches selectors by PREFIX, so the trailing dash
-// matters (group "1" must not swallow "11"), and a chain's first hop is tagged
-// `pghop-...` so it never joins the balancer by accident.
+// matters (group "1" must not swallow "11"), and a chain's earlier hops are tagged
+// `pghop-...` so they never join the balancer by accident.
 const POLICY_GROUP_PREFIX = "group:";
 const POLICY_GROUP_TYPES = ["random", "roundRobin", "leastPing", "leastLoad"];
 const POLICY_PROBE_URL = "https://www.google.com/generate_204";
 
-// Converts one saved node into 1 outbound (2 for a chain), tagged `tag`.
+// Converts one saved node into 1 outbound (N for an N-hop chain), tagged `tag`.
 // Returns null when the node cannot be converted.
 function _nodeUriToTaggedOutbounds(rawUri, tag, hopTag, inner) {
     rawUri = String(rawUri || '').trim();
@@ -781,16 +917,8 @@ function _nodeUriToTaggedOutbounds(rawUri, tag, hopTag, inner) {
     _plainVlessDefer++; // the pool pass runs once, on the final merged config
     try {
         if (/^chain:\/\//i.test(rawUri)) {
-            const u = new URL(rawUri.replace(/^chain:\/\//i, 'https://'));
-            const cfg = JSON.parse(convert_chain_uris_to_xray_json(
-                u.searchParams.get('hop1') || '', u.searchParams.get('hop2') || '', inner));
-            if (cfg.error) return null;
-            const hop2 = cfg.outbounds[0];
-            const hop1 = cfg.outbounds[1];
-            hop2.tag = tag;
-            hop1.tag = hopTag;
-            hop2.streamSettings.sockopt.dialerProxy = hopTag;
-            return [hop2, hop1];
+            // Entry hop keeps `hopTag` (as before); further hops get `hopTag-2`, `hopTag-3`, ...
+            return _chainTaggedOutbounds(rawUri, tag, k => k === 0 ? hopTag : `${hopTag}-${k + 1}`, inner);
         }
         const cfg = JSON.parse(convert_uri_to_xray_json(rawUri, inner));
         if (cfg.error || !Array.isArray(cfg.outbounds) || !cfg.outbounds[0]) return null;
@@ -868,10 +996,52 @@ function _buildPolicyGroupOutbounds(settings) {
     return result;
 }
 
+// XDRIVE (Xray-core streamSettings.xdriveSettings). Share-link params:
+// service, folder (=remoteFolder), secrets (comma-separated; Google Drive:
+// ClientID,ClientSecret,RefreshToken), extra (raw XDriveObject JSON, merged
+// on top: s3 / template / xmux / eagerWindowMs ...).
+function _buildXdriveSettings(p) {
+    const xs = {
+        service: p.get('service') || 'google-drive',
+        remoteFolder: p.get('folder') || '',
+        secrets: (p.get('secrets') || '').split(',').map(s => s.trim()).filter(Boolean)
+    };
+    const extra = p.get('extra');
+    if (extra) { try { Object.assign(xs, JSON.parse(extra)); } catch (e) {} }
+    return xs;
+}
+
+// Mux.Cool only exists on the server side of these protocols (Xray / V2Ray
+// servers). XTLS Vision flows are left alone: the server breaks a Mux
+// connection that carries TCP for them.
+const MUX_PROTOCOLS = ["vmess", "vless", "trojan", "shadowsocks"];
+function _outboundSupportsMux(o) {
+    if (!o || !MUX_PROTOCOLS.includes(o.protocol)) return false;
+    const vn = o.settings && o.settings.vnext && o.settings.vnext[0];
+    const user = vn && vn.users && vn.users[0];
+    return !(user && typeof user.flow === 'string' && /vision/i.test(user.flow));
+}
+
+// Hysteria2 bandwidth hint -> Xray quicParams.brutalUp/brutalDown string.
+// Xray reads "<number>[unit]" with k/m/g/t (bits per second) and refuses the
+// whole config for an unknown unit or for less than 65536 bytes/s, so a value
+// it would reject is dropped (""). A bare number is taken as Mbps, as in the
+// usual "Up/Down (Mbps)" fields of other clients.
+function _hy2Bandwidth(v) {
+    const m = String(v || '').trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(b|bps|k|kb|kbps|m|mb|mbps|g|gb|gbps|t|tb|tbps)?$/);
+    if (!m) return '';
+    const unit = m[2] || 'mbps';
+    const mul = { b: 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 }[unit[0]];
+    if (parseFloat(m[1]) * mul / 8 < 65536) return '';
+    return m[2] ? String(v).trim() : `${m[1]} mbps`;
+}
+
 // FinalMask (streamSettings.finalmask) is network-agnostic — it sits next to
 // tcpSettings/tlsSettings, not inside them — so it is carried in links as one
-// JSON blob rather than per-transport params: the `finalmask` query param for
-// vless/trojan/ss/hysteria2, and the `finalmask` key inside the vmess JSON.
+// JSON blob rather than per-transport params: the `fm` query param for
+// vless/trojan/ss/hysteria2/masque, and the `fm` key inside the vmess JSON
+// (v2rayNG's names; the older `finalmask` spelling is still read). Only the
+// share link uses `fm`: the generated Xray config keeps streamSettings.finalmask.
 // Pulled out here once instead of in every protocol branch below.
 function _extractFinalMaskFromUri(uri) {
     try {
@@ -880,14 +1050,17 @@ function _extractFinalMaskFromUri(uri) {
             const json = tryDecodeBase64(payload);
             if (!json) return null;
             const c = JSON.parse(json);
-            if (!c || !c.finalmask) return null;
-            return typeof c.finalmask === 'string' ? JSON.parse(c.finalmask) : c.finalmask;
+            const fmv = c && (c.fm || c.finalmask);
+            if (!fmv) return null;
+            return typeof fmv === 'string' ? JSON.parse(fmv) : fmv;
         }
         const qIdx = uri.indexOf('?');
         if (qIdx === -1) return null;
         const hashIdx = uri.indexOf('#');
         const qEnd = (hashIdx !== -1 && hashIdx > qIdx) ? hashIdx : uri.length;
-        const raw = new URLSearchParams(uri.substring(qIdx + 1, qEnd)).get('finalmask');
+        const sp = new URLSearchParams(uri.substring(qIdx + 1, qEnd));
+        // v2rayNG uses "fm"; "finalmask" kept as fallback.
+        const raw = sp.get('fm') || sp.get('finalmask');
         if (!raw) return null;
         return JSON.parse(raw);
     } catch (e) {
@@ -937,7 +1110,8 @@ function resolveDnsQueryStrategy(settings) {
 // Xray dns.* engine options. Only keys that differ from Xray's own defaults
 // are emitted (so older cores that don't know newer fields such as
 // serveStale / enableParallelQuery / useSystemHosts never see them), except
-// enableParallelQuery, whose default here is ON while Xray's is OFF.
+// enableParallelQuery: settings saved without a value keep the old default
+// (ON); new installs get dnsParallelQuery: false from vars.js.
 function buildDnsEngineOptions(settings) {
     const s = settings || {};
     const o = {};
@@ -1035,7 +1209,6 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         fragment_length: "50-100",
         fragment_interval: "10-20",
         mtu: 1350,
-        pinnedPeerCertSha256: "",
         dnsViaProxy: true,
         hijackDns: false,
         dnsDisableCache: false,
@@ -1043,7 +1216,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         dnsServeExpiredTTL: 0,
         dnsDisableFallback: false,
         dnsDisableFallbackIfMatch: false,
-        dnsParallelQuery: true,
+        dnsParallelQuery: false,
         dnsUseSystemHosts: false,
         localDns: false,
         fakeDnsLocal: false,
@@ -1073,7 +1246,8 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 streamSettings: {
                     sockopt: {
                         mark: 255,
-                        "domainStrategy": "UseIP"
+                        "domainStrategy": "UseIP",
+                        "happyEyeballs": { ...FREEDOM_HAPPY_EYEBALLS }
                     }
                 }
             };
@@ -1113,7 +1287,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     ...(c.ech ? { echConfigList: c.ech } : {}),
                     ...(c.vcn ? { verifyPeerCertByName: c.vcn } : {})
                 };
-                const nodePcs = c.pcs || settings.pinnedPeerCertSha256;
+                const nodePcs = c.pcs;
                 if (nodePcs) {
                     outbound.streamSettings.tlsSettings.pinnedPeerCertSha256 = nodePcs;
                 }
@@ -1140,7 +1314,8 @@ function convert_uri_to_xray_json(uri, optional_settings) {
             } else if (vmessNet === 'ws') {
                 outbound.streamSettings.wsSettings = {
                     path: c.path || "/",
-                    headers: { Host: c.host || "" }
+                    headers: { Host: c.host || "" },
+                    heartbeatPeriod: 30
                 };
             } else if (vmessNet === 'httpupgrade') {
                 outbound.streamSettings.httpupgradeSettings = {
@@ -1220,7 +1395,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                         ...(p.get('ech') ? { echConfigList: p.get('ech') } : {}),
                         ...(p.get('vcn') ? { verifyPeerCertByName: p.get('vcn') } : {})
                     };
-                    const nodePcs = p.get('pcs') || settings.pinnedPeerCertSha256;
+                    const nodePcs = p.get('pcs');
                     if (nodePcs) {
                         outbound.streamSettings.tlsSettings.pinnedPeerCertSha256 = nodePcs;
                     }
@@ -1249,7 +1424,8 @@ function convert_uri_to_xray_json(uri, optional_settings) {
             } else if (net === 'ws') {
                 outbound.streamSettings.wsSettings = {
                     path: p.get('path') || "/",
-                    host: p.get('host') || ""
+                    host: p.get('host') || "",
+                    heartbeatPeriod: 30
                 };
             } else if (net === 'httpupgrade') {
                 outbound.streamSettings.httpupgradeSettings = {
@@ -1277,6 +1453,11 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     multiMode: p.get('mode') === 'multi',
                     ...(p.get('authority') ? { authority: p.get('authority') } : {})
                 };
+            } else if (net === 'xdrive') {
+                // XDRIVE only works with VLESS (+ encryption) and mux; Xray
+                // refuses to start otherwise.
+                if (proto !== 'vless') throw new Error('xdrive transport requires VLESS');
+                outbound.streamSettings.xdriveSettings = _buildXdriveSettings(p);
             }
         }
         else if (uri.startsWith('ss://') || uri.startsWith('shadowsocks://')) {
@@ -1392,7 +1573,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                                 ...(ssParams.get('ech') ? { echConfigList: ssParams.get('ech') } : {}),
                                 ...(ssParams.get('vcn') ? { verifyPeerCertByName: ssParams.get('vcn') } : {})
                             };
-                            const nodePcs = ssParams.get('pcs') || settings.pinnedPeerCertSha256;
+                            const nodePcs = ssParams.get('pcs');
                             if (nodePcs) {
                                 outbound.streamSettings.tlsSettings.pinnedPeerCertSha256 = nodePcs;
                             }
@@ -1421,7 +1602,8 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     } else if (net === 'ws') {
                         outbound.streamSettings.wsSettings = {
                             path: ssParams.get('path') || "/",
-                            host: ssParams.get('host') || ""
+                            host: ssParams.get('host') || "",
+                            heartbeatPeriod: 30
                         };
                     } else if (net === 'httpupgrade') {
                         outbound.streamSettings.httpupgradeSettings = {
@@ -1481,14 +1663,12 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                                     serverName: pOpts.host || ssHost
                                     // "allowInsecure" was removed by Xray-core; never emit it into config.json.
                                 };
-                                if (settings.pinnedPeerCertSha256) {
-                                    outbound.streamSettings.tlsSettings.pinnedPeerCertSha256 = settings.pinnedPeerCertSha256;
-                                }
                             }
                             if (pluginNet === 'ws') {
                                 outbound.streamSettings.wsSettings = {
                                     path: pOpts.path || '/',
-                                    headers: pOpts.host ? { Host: pOpts.host } : {}
+                                    headers: pOpts.host ? { Host: pOpts.host } : {},
+                                    heartbeatPeriod: 30
                                 };
                             } else if (pluginNet === 'quic') {
                                 outbound.streamSettings.quicSettings = {
@@ -1538,13 +1718,15 @@ function convert_uri_to_xray_json(uri, optional_settings) {
             const fakeHttpUri = uri.replace(/^(hy2|hysteria2):\/\//i, 'https://');
             const u = new URL(fakeHttpUri);
             const p = new URLSearchParams(u.search);
+            const hyHost = unwrapIPv6(u.hostname);
 
             // Xray-core's "settings" block for protocol "hysteria" only carries
-            // the connection target — auth/bandwidth/masquerade live under
-            // streamSettings.hysteriaSettings instead.
+            // the connection target — auth lives under streamSettings.hysteriaSettings,
+            // and everything packet-level (brutal congestion, salamander/gecko
+            // obfs, UDP port hopping) lives under streamSettings.finalmask.
             const hy2Settings = {
                 version: 2,
-                address: unwrapIPv6(u.hostname),
+                address: hyHost,
                 port: +u.port || 443
             };
 
@@ -1552,30 +1734,27 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 version: 2,
                 auth: decodeURIComponent(u.username)
             };
-            // udpIdleTimeout must be 2-600s if present; default matches Xray's own default of 60
-            const udpIdleTimeout = parseInt(p.get('udpIdleTimeout')) || 60;
-            hySettings.udpIdleTimeout = Math.min(600, Math.max(2, udpIdleTimeout));
-            // Bandwidth hints (Xray expects strings like "100 mbps")
-            if (p.get('down') || p.get('bandwidth')) {
-                hySettings.down = p.get('down') || p.get('bandwidth');
-            }
-            if (p.get('up')) {
-                hySettings.up = p.get('up');
-            }
-            // Port hopping: mport param carries the range (e.g. "20000-30000")
-            if (p.get('mport')) {
-                hySettings.udphop = {
-                    port: p.get('mport'),
-                    interval: parseInt(p.get('hopInterval')) || 30
-                };
+            // udpIdleTimeout (2-600s) is only emitted when the link carries it;
+            // otherwise Xray's own default (60) applies.
+            if (p.get('udpIdleTimeout')) {
+                const udpIdleTimeout = parseInt(p.get('udpIdleTimeout'));
+                if (udpIdleTimeout) hySettings.udpIdleTimeout = Math.min(600, Math.max(2, udpIdleTimeout));
             }
 
+            // "insecure" / "allowInsecure" are not honoured: Xray-core removed
+            // allowInsecure (it refuses a config that sets it), use pinSHA256/vcn.
             const hyTlsSettings = {
-                serverName: p.get('sni') || p.get('peer') || unwrapIPv6(u.hostname)
+                serverName: p.get('sni') || p.get('peer') || hyHost,
+                alpn: ['h3']
             };
             const hyAlpn = p.get('alpn');
             if (hyAlpn) hyTlsSettings.alpn = hyAlpn.split(',').map(s => s.trim()).filter(Boolean);
             if (p.get('ech')) hyTlsSettings.echConfigList = p.get('ech');
+            // Certificate pinning: Hysteria2 links call it pinSHA256 (hex, often
+            // colon-separated); the rest of this project uses pcs.
+            let hyPin = p.get('pinSHA256') || p.get('pcs') || '';
+            if (/^([0-9a-f]{2}:)+[0-9a-f]{2}$/i.test(hyPin)) hyPin = hyPin.replace(/:/g, '').toLowerCase();
+            if (hyPin) hyTlsSettings.pinnedPeerCertSha256 = hyPin;
 
             outbound = {
                 tag: "proxy",
@@ -1590,39 +1769,68 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 }
             };
 
-            // Obfuscation (Salamander). Accepts the SIP008/mihomo-style
-            // ?obfs=salamander&obfs-password=... convention (also tolerating
-            // the camelCase ?obfsPassword= variant this project's own edit
-            // form emits/reads). This was previously ignored entirely, so a
-            // Hysteria2 node configured with obfs silently ran WITHOUT
-            // obfuscation — connecting fine to a plain server but failing
-            // (or exposing the traffic pattern) against an obfs-only one.
-            //
-            // Xray-core used to expose this as a flat streamSettings.udpmasks
-            // array; that field has since been folded into the unified
-            // "finalmask" packet-masking subsystem, which nests UDP masks
-            // under streamSettings.finalmask.udp (alongside a sibling "tcp"
-            // array and a "quicParams" block for congestion/udpHop). V2RayNG
-            // and current Xray-core builds only understand the new shape —
-            // udpmasks is no longer read, so obfuscation silently vanished
-            // even though this code thought it had set it.
+            const hyFm = {};
+
+            // Brutal congestion control: any bandwidth hint switches QUIC to
+            // brutal with the given up/down rates (k/m/g/t units; a bare number
+            // is taken as Mbps). A value Xray would refuse is left out.
+            const bwDown = _hy2Bandwidth(p.get('down') || p.get('bandwidth'));
+            const bwUp = _hy2Bandwidth(p.get('up'));
+            if (bwDown || bwUp) {
+                hyFm.quicParams = { congestion: 'brutal' };
+                if (bwDown) hyFm.quicParams.brutalDown = bwDown;
+                if (bwUp) hyFm.quicParams.brutalUp = bwUp;
+            }
+
+            const hyUdp = [];
+            // Obfuscation: ?obfs=salamander|gecko&obfs-password=... (also the
+            // camelCase ?obfsPassword= this project's own edit form emits).
+            // "gecko" is salamander plus a random packet-size window, which
+            // Xray expresses as settings.packetSize = "<min>-<max>".
+            // Xray folded the old flat streamSettings.udpmasks into
+            // finalmask.udp, so the mask must live there.
             const obfsType = (p.get('obfs') || '').toLowerCase();
             const obfsPassword = p.get('obfs-password') || p.get('obfsPassword') || '';
-            if (obfsPassword && (obfsType === 'salamander' || !obfsType)) {
-                outbound.streamSettings.finalmask = {
-                    udp: [{
-                        type: 'salamander',
-                        settings: { password: obfsPassword }
-                    }]
-                };
+            if (obfsPassword && (obfsType === 'salamander' || obfsType === 'gecko' || !obfsType)) {
+                const settings = {};
+                if (obfsType === 'gecko') {
+                    // Xray accepts 1..2048 for the gecko packet-size window.
+                    const clampP = (v, d) => Math.min(2048, Math.max(1, parseInt(v) || d));
+                    const minP = clampP(p.get('minPacketSize'), 512);
+                    const maxP = clampP(p.get('maxPacketSize'), 1200);
+                    settings.packetSize = `${Math.min(minP, maxP)}-${Math.max(minP, maxP)}`;
+                }
+                settings.password = obfsPassword;
+                hyUdp.push({ type: 'salamander', settings });
             }
+
+            // Port hopping (mport=20000-30000) → udphop mask. Both ends hop on
+            // the interval (Xray: at least 5 s); the interval is a string in
+            // Xray's schema.
+            if (p.get('mport')) {
+                hyUdp.push({
+                    type: 'udphop',
+                    settings: {
+                        interval: String(Math.max(5, parseInt(p.get('hopInterval')) || 30)),
+                        mode: 'intervallocal,intervalremote',
+                        remotePorts: p.get('mport')
+                    }
+                });
+            }
+            if (hyUdp.length) hyFm.udp = hyUdp;
+            if (Object.keys(hyFm).length) outbound.streamSettings.finalmask = hyFm;
         }
         else if (uri.startsWith('masque://')) {
             // MASQUE CONNECT-IP (RFC 9484): an IP tunnel over HTTP/3 (QUIC) or
             // HTTP/2 (TCP). URI shape:
-            //   masque://[user[:pass]@]host:port?sni=&alpn=&fp=&host=&path=
-            //            &headers=<json>&dns=&pcs=&vcn=&finalmask=
-            //            &wpk=&wpub=&address=      (Cloudflare WARP device)#name
+            // v2rayNG-compatible shape:
+            //   masque://<warp-private-key>@host:port?type=masque&security=tls
+            //            &sni=&alpn=h3&host=&path=&headers=<json>&dns=&pcs=&vcn=
+            //            &publickey=<warp-public-key>&address=&fm=<json>#remark
+            // (v2rayNG also writes insecure=0&allowInsecure=0; "allowInsecure"
+            // was removed by Xray-core, so it is neither read nor written.)
+            // With `publickey` (or legacy `wpk`) present the userinfo is the
+            // WARP device private key; otherwise it is Basic auth user[:pass].
             const fakeHttpUri = uri.replace(/^masque:\/\//i, 'https://');
             const u = new URL(fakeHttpUri);
             const p = new URLSearchParams(u.search);
@@ -1636,13 +1844,14 @@ function convert_uri_to_xray_json(uri, optional_settings) {
             if (p.get('host')) masqueSettings.host = p.get('host');
             if (p.get('path')) masqueSettings.path = p.get('path');
 
-            const wpk = p.get('wpk');
+            const wpub = p.get('publickey') || p.get('wpub') || '';
+            const wpk = p.get('wpk') || (wpub && u.username ? decodeURIComponent(u.username) : '');
             if (wpk) {
                 // WARP device: user/pass can no longer be set and the tunnel
                 // addresses come from warp.address, not from the server.
                 masqueSettings.warp = {
                     privateKey: wpk,
-                    ...(p.get('wpub') ? { publicKey: p.get('wpub') } : {}),
+                    ...(wpub ? { publicKey: wpub } : {}),
                     address: (p.get('address') || '172.16.0.2/32').split(',').map(s => s.trim()).filter(Boolean)
                 };
             } else {
@@ -1664,8 +1873,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
             if (p.get('alpn')) mqTls.alpn = p.get('alpn').split(',').map(s => s.trim()).filter(Boolean);
             if (p.get('fp')) mqTls.fingerprint = p.get('fp');
             if (p.get('vcn')) mqTls.verifyPeerCertByName = p.get('vcn');
-            // Per-node pin only: the global pinnedPeerCertSha256 would override
-            // (and break) the WARP edge's publicKey pin.
+            // Per-node pin only (there is no global pin).
             if (p.get('pcs')) mqTls.pinnedPeerCertSha256 = p.get('pcs');
 
             outbound = {
@@ -1673,10 +1881,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 protocol: "masque",
                 settings: mqSettings,
                 streamSettings: {
-                    // masque.md writes the transport selector as "method";
-                    // the rest of this project uses "network". Emit both.
                     network: "masque",
-                    method: "masque",
                     security: "tls",
                     tlsSettings: mqTls,
                     masqueSettings,
@@ -1753,8 +1958,19 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         _mergeFinalMask(outbound.streamSettings, _extractFinalMaskFromUri(uri));
     }
 
-    if (settings.mux && !isDirectOnly && outbound.protocol !== 'masque') {
-        outbound.streamSettings.mux = {
+    // Mux is an outbound-level object in Xray ("mux" next to "streamSettings");
+    // inside streamSettings it was silently ignored.
+    // XDRIVE: mux is mandatory (each mux connection = one XDRIVE session).
+    // Xray-core refuses to start an xdrive client without outbound-level mux.
+    if (outbound.streamSettings && outbound.streamSettings.network === 'xdrive' && !isDirectOnly) {
+        outbound.mux = {
+            enabled: true,
+            concurrency: parseInt(settings.mux_connections) || 8,
+            xudpConcurrency: 8,
+            xudpProxyUDP443: "reject"
+        };
+    } else if (settings.mux && !isDirectOnly && _outboundSupportsMux(outbound)) {
+        outbound.mux = {
             enabled: true,
             concurrency: parseInt(settings.mux_connections) || 8
         };
@@ -1790,11 +2006,14 @@ function convert_uri_to_xray_json(uri, optional_settings) {
 
     // Resolve effective fakeip flag — new field (fakeDnsLocal) takes priority when
     // Local DNS is enabled; fall back to legacy fakeDns for backward compatibility.
-    const useFakeIp = settings.localDns
+    // The built-in direct node (freedom://) does not support FakeDNS: it is a
+    // pure router, so the setting is ignored (the saved value is kept and
+    // takes effect again as soon as a real node is selected).
+    const useFakeIp = (settings.localDns && !isDirectOnly)
         ? settings.fakeDnsLocal
         : false;
 
-    // Sniffing destOverride. With Fake DNS on, apps connect to 198.18.0.0/15
+    // Sniffing destOverride. With Fake DNS on, apps connect to 198.19.0.0/16
     // addresses; "fakedns" lets the sniffer map such an IP back to the domain
     // it was allocated for, so routing rules and the proxy see the real name.
     // Only added when the FakeDNS pool exists (Xray refuses it otherwise).
@@ -1812,7 +2031,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         // Xray only recognises the literal address "fakedns" for this; any
         // other string (e.g. "fakeip", the sing-box spelling) is treated as
         // a hostname and turned into a UDP DNS client for "<name>:53".
-        // No expectIPs here: FakeDNS answers come from 198.18.0.0/15, which
+        // No expectIPs here: FakeDNS answers come from 198.19.0.0/16, which
         // is inside geoip:private, so "geoip:!private" would discard every
         // fake answer and silently fall through to the real resolvers.
         if (useFakeIp) {
@@ -1938,7 +2157,8 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 "streamSettings": {
                     "sockopt": { 
                         mark: 255,
-                        "domainStrategy": "UseIP"
+                        "domainStrategy": "UseIP",
+                        "happyEyeballs": { ...FREEDOM_HAPPY_EYEBALLS }
                     }
                 }
             },
@@ -2081,11 +2301,25 @@ function _serializeFinalMaskForUri(ss, opts) {
                 return true;
             });
         }
+        if (k === 'udp' && opts && opts.dropUdpHop) {
+            let droppedHop = false;
+            arr = arr.filter(m => {
+                if (!droppedHop && m && m.type === 'udphop') { droppedHop = true; return false; }
+                return true;
+            });
+        }
         if (arr.length) out[k] = arr;
     });
 
-    if (fm.quicParams && typeof fm.quicParams === 'object' && Object.keys(fm.quicParams).length) {
-        out.quicParams = fm.quicParams;
+    if (fm.quicParams && typeof fm.quicParams === 'object') {
+        let qp = fm.quicParams;
+        if (opts && opts.dropBrutal) {
+            // brutal up/down/congestion already ride in the up/down params
+            qp = { ...qp };
+            delete qp.brutalUp; delete qp.brutalDown;
+            if (qp.congestion === 'brutal') delete qp.congestion;
+        }
+        if (Object.keys(qp).length) out.quicParams = qp;
     }
     Object.keys(fm).forEach(k => {
         if (k !== 'tcp' && k !== 'udp' && k !== 'quicParams') out[k] = fm[k];
@@ -2170,7 +2404,7 @@ function convert_outbound_to_uri(outbound) {
             }
 
             const fmStr = _serializeFinalMaskForUri(ss);
-            if (fmStr) { try { obj.finalmask = JSON.parse(fmStr); } catch (e) {} }
+            if (fmStr) { try { obj.fm = JSON.parse(fmStr); } catch (e) {} }
 
             return 'vmess://' + btoa(JSON.stringify(obj));
         }
@@ -2232,6 +2466,14 @@ function convert_outbound_to_uri(outbound) {
                 q.serviceName = gs.serviceName || '';
                 if (gs.multiMode) q.mode = 'multi';
                 if (gs.authority) q.authority = gs.authority;
+            } else if (net === 'xdrive') {
+                const xd = ss.xdriveSettings || {};
+                q.service = xd.service || 'google-drive';
+                if (xd.remoteFolder) q.folder = xd.remoteFolder;
+                if (Array.isArray(xd.secrets) && xd.secrets.length) q.secrets = xd.secrets.join(',');
+                const xrest = Object.assign({}, xd);
+                delete xrest.service; delete xrest.remoteFolder; delete xrest.secrets;
+                if (Object.keys(xrest).length) q.extra = JSON.stringify(xrest);
             } else if (net === 'kcp' || net === 'mkcp') {
                 const ks = ss.kcpSettings || {};
                 q.headerType = (ks.header || {}).type || 'none';
@@ -2256,7 +2498,7 @@ function convert_outbound_to_uri(outbound) {
             }
 
             const fmStr = _serializeFinalMaskForUri(ss);
-            if (fmStr) q.finalmask = fmStr;
+            if (fmStr) q.fm = fmStr;
 
             const queryStr = buildQuery(q);
             const nodeTag = (proto === 'vless' ? 'VLESS Node' : 'Trojan Node');
@@ -2349,7 +2591,7 @@ function convert_outbound_to_uri(outbound) {
             }
 
             const fmStr = _serializeFinalMaskForUri(ss);
-            if (fmStr) q.finalmask = fmStr;
+            if (fmStr) q.fm = fmStr;
 
             const queryStr = buildQuery(q);
             const suffix = queryStr ? `?${queryStr}` : '';
@@ -2405,33 +2647,47 @@ function convert_outbound_to_uri(outbound) {
             const cfg = outbound.settings || {};
             const tls = ss.tlsSettings || {};
             const hy  = ss.hysteriaSettings || {};
-            // Obfuscation lives in streamSettings.finalmask.udp (formerly
-            // the flat streamSettings.udpmasks array, now folded into the
-            // unified finalmask packet-masking subsystem) — not inside
-            // hysteriaSettings. Read it back so a round-tripped/shared URI
-            // doesn't silently drop obfs. Also fall back to the legacy
-            // udpmasks field so configs saved before this fix still export.
-            const salamander = ((ss.finalmask && ss.finalmask.udp) || ss.udpmasks || [])
-                .find(m => m && m.type === 'salamander');
+            // Obfuscation, brutal congestion and port hopping all live in
+            // streamSettings.finalmask (udp masks + quicParams) — not inside
+            // hysteriaSettings. Read them back so a round-tripped/shared URI
+            // doesn't silently drop them. Legacy hysteriaSettings.up/down/udphop
+            // and the flat udpmasks field are still honoured for older saves.
+            const fmUdp = (ss.finalmask && ss.finalmask.udp) || ss.udpmasks || [];
+            const salamander = fmUdp.find(m => m && m.type === 'salamander');
+            const udphop = fmUdp.find(m => m && m.type === 'udphop');
+            const qp = (ss.finalmask && ss.finalmask.quicParams) || {};
 
             const q = {};
+            q.security = 'tls';
             if (tls.serverName) q.sni = tls.serverName;
             if (tls.alpn?.length) q.alpn = tls.alpn.join(',');
-            if (tls.allowInsecure) q.insecure = '1';
+            // "allowInsecure" was removed by Xray-core; never emit it into the exported URI.
             if (tls.echConfigList) q.ech = tls.echConfigList;
-            if (hy.down) q.down = hy.down;
-            if (hy.up)   q.up   = hy.up;
+            if (tls.pinnedPeerCertSha256) q.pinSHA256 = tls.pinnedPeerCertSha256;
+            const bwDown = qp.brutalDown || hy.down;
+            const bwUp   = qp.brutalUp   || hy.up;
+            if (bwDown) q.down = bwDown;
+            if (bwUp)   q.up   = bwUp;
             if (hy.udpIdleTimeout) q.udpIdleTimeout = hy.udpIdleTimeout;
-            if (hy.udphop) {
+            if (udphop && udphop.settings && udphop.settings.remotePorts) {
+                q.mport = udphop.settings.remotePorts;
+                if (udphop.settings.interval) q.hopInterval = String(udphop.settings.interval);
+            } else if (hy.udphop) {
                 q.mport = hy.udphop.port;
                 if (hy.udphop.interval) q.hopInterval = hy.udphop.interval;
             }
             if (salamander && salamander.settings && salamander.settings.password) {
-                q.obfs = 'salamander';
+                const ps = String(salamander.settings.packetSize || '').match(/^(\d+)-(\d+)$/);
+                q.obfs = ps ? 'gecko' : 'salamander';
                 q['obfs-password'] = salamander.settings.password;
+                if (ps) { q.minPacketSize = ps[1]; q.maxPacketSize = ps[2]; }
             }
-            const fmStr = _serializeFinalMaskForUri(ss, { dropUdpSalamander: !!salamander });
-            if (fmStr) q.finalmask = fmStr;
+            const fmStr = _serializeFinalMaskForUri(ss, {
+                dropUdpSalamander: !!(salamander && salamander.settings && salamander.settings.password),
+                dropUdpHop: !!(udphop && udphop.settings && udphop.settings.remotePorts),
+                dropBrutal: !!(bwDown || bwUp)
+            });
+            if (fmStr) q.fm = fmStr;
 
             const queryStr = buildQuery(q);
             const nodeTag  = 'Hysteria2 Node';
@@ -2445,25 +2701,28 @@ function convert_outbound_to_uri(outbound) {
             const tls = ss.tlsSettings || {};
             const mq  = ss.masqueSettings || {};
             const q = {};
+            q.type = 'masque';
+            q.security = 'tls';
             if (mq.host) q.host = mq.host;
             if (mq.path) q.path = mq.path;
             if (mq.headers && Object.keys(mq.headers).length) q.headers = JSON.stringify(mq.headers);
             if (mq.warp) {
-                if (mq.warp.privateKey) q.wpk = mq.warp.privateKey;
-                if (mq.warp.publicKey)  q.wpub = mq.warp.publicKey;
+                if (mq.warp.publicKey)  q.publickey = mq.warp.publicKey;
                 if (mq.warp.address?.length) q.address = mq.warp.address.join(',');
             }
             if (tls.serverName) q.sni = tls.serverName;
-            if (tls.alpn?.length) q.alpn = tls.alpn.join(',');
+            q.alpn = tls.alpn?.length ? tls.alpn.join(',') : 'h3';
             if (tls.fingerprint) q.fp = tls.fingerprint;
             if (tls.pinnedPeerCertSha256) q.pcs = tls.pinnedPeerCertSha256;
             if (tls.verifyPeerCertByName) q.vcn = tls.verifyPeerCertByName;
             if (cfg.remoteDNS?.length) q.dns = cfg.remoteDNS.join(',');
             const fmStr = _serializeFinalMaskForUri(ss);
-            if (fmStr) q.finalmask = fmStr;
+            if (fmStr) q.fm = fmStr;
 
             let auth = '';
-            if (!mq.warp && (mq.user || mq.pass)) {
+            if (mq.warp && mq.warp.privateKey) {
+                auth = pct(mq.warp.privateKey) + '@';
+            } else if (mq.user || mq.pass) {
                 auth = pct(mq.user || '');
                 if (mq.pass) auth += ':' + pct(mq.pass);
                 auth += '@';
