@@ -950,6 +950,20 @@ function _buildPolicyGroupOutbounds(settings) {
     return result;
 }
 
+// Hysteria2 bandwidth hint -> Xray quicParams.brutalUp/brutalDown string.
+// Xray reads "<number>[unit]" with k/m/g/t (bits per second) and refuses the
+// whole config for an unknown unit or for less than 65536 bytes/s, so a value
+// it would reject is dropped (""). A bare number is taken as Mbps, as in the
+// usual "Up/Down (Mbps)" fields of other clients.
+function _hy2Bandwidth(v) {
+    const m = String(v || '').trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(b|bps|k|kb|kbps|m|mb|mbps|g|gb|gbps|t|tb|tbps)?$/);
+    if (!m) return '';
+    const unit = m[2] || 'mbps';
+    const mul = { b: 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 }[unit[0]];
+    if (parseFloat(m[1]) * mul / 8 < 65536) return '';
+    return m[2] ? String(v).trim() : `${m[1]} mbps`;
+}
+
 // FinalMask (streamSettings.finalmask) is network-agnostic — it sits next to
 // tcpSettings/tlsSettings, not inside them — so it is carried in links as one
 // JSON blob rather than per-transport params: the `fm` query param for
@@ -1627,13 +1641,15 @@ function convert_uri_to_xray_json(uri, optional_settings) {
             const fakeHttpUri = uri.replace(/^(hy2|hysteria2):\/\//i, 'https://');
             const u = new URL(fakeHttpUri);
             const p = new URLSearchParams(u.search);
+            const hyHost = unwrapIPv6(u.hostname);
 
             // Xray-core's "settings" block for protocol "hysteria" only carries
-            // the connection target — auth/bandwidth/masquerade live under
-            // streamSettings.hysteriaSettings instead.
+            // the connection target — auth lives under streamSettings.hysteriaSettings,
+            // and everything packet-level (brutal congestion, salamander/gecko
+            // obfs, UDP port hopping) lives under streamSettings.finalmask.
             const hy2Settings = {
                 version: 2,
-                address: unwrapIPv6(u.hostname),
+                address: hyHost,
                 port: +u.port || 443
             };
 
@@ -1641,30 +1657,27 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 version: 2,
                 auth: decodeURIComponent(u.username)
             };
-            // udpIdleTimeout must be 2-600s if present; default matches Xray's own default of 60
-            const udpIdleTimeout = parseInt(p.get('udpIdleTimeout')) || 60;
-            hySettings.udpIdleTimeout = Math.min(600, Math.max(2, udpIdleTimeout));
-            // Bandwidth hints (Xray expects strings like "100 mbps")
-            if (p.get('down') || p.get('bandwidth')) {
-                hySettings.down = p.get('down') || p.get('bandwidth');
-            }
-            if (p.get('up')) {
-                hySettings.up = p.get('up');
-            }
-            // Port hopping: mport param carries the range (e.g. "20000-30000")
-            if (p.get('mport')) {
-                hySettings.udphop = {
-                    port: p.get('mport'),
-                    interval: parseInt(p.get('hopInterval')) || 30
-                };
+            // udpIdleTimeout (2-600s) is only emitted when the link carries it;
+            // otherwise Xray's own default (60) applies.
+            if (p.get('udpIdleTimeout')) {
+                const udpIdleTimeout = parseInt(p.get('udpIdleTimeout'));
+                if (udpIdleTimeout) hySettings.udpIdleTimeout = Math.min(600, Math.max(2, udpIdleTimeout));
             }
 
+            // "insecure" / "allowInsecure" are not honoured: Xray-core removed
+            // allowInsecure (it refuses a config that sets it), use pinSHA256/vcn.
             const hyTlsSettings = {
-                serverName: p.get('sni') || p.get('peer') || unwrapIPv6(u.hostname)
+                serverName: p.get('sni') || p.get('peer') || hyHost,
+                alpn: ['h3']
             };
             const hyAlpn = p.get('alpn');
             if (hyAlpn) hyTlsSettings.alpn = hyAlpn.split(',').map(s => s.trim()).filter(Boolean);
             if (p.get('ech')) hyTlsSettings.echConfigList = p.get('ech');
+            // Certificate pinning: Hysteria2 links call it pinSHA256 (hex, often
+            // colon-separated); the rest of this project uses pcs.
+            let hyPin = p.get('pinSHA256') || p.get('pcs') || '';
+            if (/^([0-9a-f]{2}:)+[0-9a-f]{2}$/i.test(hyPin)) hyPin = hyPin.replace(/:/g, '').toLowerCase();
+            if (hyPin) hyTlsSettings.pinnedPeerCertSha256 = hyPin;
 
             outbound = {
                 tag: "proxy",
@@ -1679,32 +1692,56 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 }
             };
 
-            // Obfuscation (Salamander). Accepts the SIP008/mihomo-style
-            // ?obfs=salamander&obfs-password=... convention (also tolerating
-            // the camelCase ?obfsPassword= variant this project's own edit
-            // form emits/reads). This was previously ignored entirely, so a
-            // Hysteria2 node configured with obfs silently ran WITHOUT
-            // obfuscation — connecting fine to a plain server but failing
-            // (or exposing the traffic pattern) against an obfs-only one.
-            //
-            // Xray-core used to expose this as a flat streamSettings.udpmasks
-            // array; that field has since been folded into the unified
-            // "finalmask" packet-masking subsystem, which nests UDP masks
-            // under streamSettings.finalmask.udp (alongside a sibling "tcp"
-            // array and a "quicParams" block for congestion/udpHop). V2RayNG
-            // and current Xray-core builds only understand the new shape —
-            // udpmasks is no longer read, so obfuscation silently vanished
-            // even though this code thought it had set it.
+            const hyFm = {};
+
+            // Brutal congestion control: any bandwidth hint switches QUIC to
+            // brutal with the given up/down rates (k/m/g/t units; a bare number
+            // is taken as Mbps). A value Xray would refuse is left out.
+            const bwDown = _hy2Bandwidth(p.get('down') || p.get('bandwidth'));
+            const bwUp = _hy2Bandwidth(p.get('up'));
+            if (bwDown || bwUp) {
+                hyFm.quicParams = { congestion: 'brutal' };
+                if (bwDown) hyFm.quicParams.brutalDown = bwDown;
+                if (bwUp) hyFm.quicParams.brutalUp = bwUp;
+            }
+
+            const hyUdp = [];
+            // Obfuscation: ?obfs=salamander|gecko&obfs-password=... (also the
+            // camelCase ?obfsPassword= this project's own edit form emits).
+            // "gecko" is salamander plus a random packet-size window, which
+            // Xray expresses as settings.packetSize = "<min>-<max>".
+            // Xray folded the old flat streamSettings.udpmasks into
+            // finalmask.udp, so the mask must live there.
             const obfsType = (p.get('obfs') || '').toLowerCase();
             const obfsPassword = p.get('obfs-password') || p.get('obfsPassword') || '';
-            if (obfsPassword && (obfsType === 'salamander' || !obfsType)) {
-                outbound.streamSettings.finalmask = {
-                    udp: [{
-                        type: 'salamander',
-                        settings: { password: obfsPassword }
-                    }]
-                };
+            if (obfsPassword && (obfsType === 'salamander' || obfsType === 'gecko' || !obfsType)) {
+                const settings = {};
+                if (obfsType === 'gecko') {
+                    // Xray accepts 1..2048 for the gecko packet-size window.
+                    const clampP = (v, d) => Math.min(2048, Math.max(1, parseInt(v) || d));
+                    const minP = clampP(p.get('minPacketSize'), 512);
+                    const maxP = clampP(p.get('maxPacketSize'), 1200);
+                    settings.packetSize = `${Math.min(minP, maxP)}-${Math.max(minP, maxP)}`;
+                }
+                settings.password = obfsPassword;
+                hyUdp.push({ type: 'salamander', settings });
             }
+
+            // Port hopping (mport=20000-30000) → udphop mask. Both ends hop on
+            // the interval (Xray: at least 5 s); the interval is a string in
+            // Xray's schema.
+            if (p.get('mport')) {
+                hyUdp.push({
+                    type: 'udphop',
+                    settings: {
+                        interval: String(Math.max(5, parseInt(p.get('hopInterval')) || 30)),
+                        mode: 'intervallocal,intervalremote',
+                        remotePorts: p.get('mport')
+                    }
+                });
+            }
+            if (hyUdp.length) hyFm.udp = hyUdp;
+            if (Object.keys(hyFm).length) outbound.streamSettings.finalmask = hyFm;
         }
         else if (uri.startsWith('masque://')) {
             // MASQUE CONNECT-IP (RFC 9484): an IP tunnel over HTTP/3 (QUIC) or
@@ -2176,11 +2213,25 @@ function _serializeFinalMaskForUri(ss, opts) {
                 return true;
             });
         }
+        if (k === 'udp' && opts && opts.dropUdpHop) {
+            let droppedHop = false;
+            arr = arr.filter(m => {
+                if (!droppedHop && m && m.type === 'udphop') { droppedHop = true; return false; }
+                return true;
+            });
+        }
         if (arr.length) out[k] = arr;
     });
 
-    if (fm.quicParams && typeof fm.quicParams === 'object' && Object.keys(fm.quicParams).length) {
-        out.quicParams = fm.quicParams;
+    if (fm.quicParams && typeof fm.quicParams === 'object') {
+        let qp = fm.quicParams;
+        if (opts && opts.dropBrutal) {
+            // brutal up/down/congestion already ride in the up/down params
+            qp = { ...qp };
+            delete qp.brutalUp; delete qp.brutalDown;
+            if (qp.congestion === 'brutal') delete qp.congestion;
+        }
+        if (Object.keys(qp).length) out.quicParams = qp;
     }
     Object.keys(fm).forEach(k => {
         if (k !== 'tcp' && k !== 'udp' && k !== 'quicParams') out[k] = fm[k];
@@ -2500,32 +2551,46 @@ function convert_outbound_to_uri(outbound) {
             const cfg = outbound.settings || {};
             const tls = ss.tlsSettings || {};
             const hy  = ss.hysteriaSettings || {};
-            // Obfuscation lives in streamSettings.finalmask.udp (formerly
-            // the flat streamSettings.udpmasks array, now folded into the
-            // unified finalmask packet-masking subsystem) — not inside
-            // hysteriaSettings. Read it back so a round-tripped/shared URI
-            // doesn't silently drop obfs. Also fall back to the legacy
-            // udpmasks field so configs saved before this fix still export.
-            const salamander = ((ss.finalmask && ss.finalmask.udp) || ss.udpmasks || [])
-                .find(m => m && m.type === 'salamander');
+            // Obfuscation, brutal congestion and port hopping all live in
+            // streamSettings.finalmask (udp masks + quicParams) — not inside
+            // hysteriaSettings. Read them back so a round-tripped/shared URI
+            // doesn't silently drop them. Legacy hysteriaSettings.up/down/udphop
+            // and the flat udpmasks field are still honoured for older saves.
+            const fmUdp = (ss.finalmask && ss.finalmask.udp) || ss.udpmasks || [];
+            const salamander = fmUdp.find(m => m && m.type === 'salamander');
+            const udphop = fmUdp.find(m => m && m.type === 'udphop');
+            const qp = (ss.finalmask && ss.finalmask.quicParams) || {};
 
             const q = {};
+            q.security = 'tls';
             if (tls.serverName) q.sni = tls.serverName;
             if (tls.alpn?.length) q.alpn = tls.alpn.join(',');
-            if (tls.allowInsecure) q.insecure = '1';
+            // "allowInsecure" was removed by Xray-core; never emit it into the exported URI.
             if (tls.echConfigList) q.ech = tls.echConfigList;
-            if (hy.down) q.down = hy.down;
-            if (hy.up)   q.up   = hy.up;
+            if (tls.pinnedPeerCertSha256) q.pinSHA256 = tls.pinnedPeerCertSha256;
+            const bwDown = qp.brutalDown || hy.down;
+            const bwUp   = qp.brutalUp   || hy.up;
+            if (bwDown) q.down = bwDown;
+            if (bwUp)   q.up   = bwUp;
             if (hy.udpIdleTimeout) q.udpIdleTimeout = hy.udpIdleTimeout;
-            if (hy.udphop) {
+            if (udphop && udphop.settings && udphop.settings.remotePorts) {
+                q.mport = udphop.settings.remotePorts;
+                if (udphop.settings.interval) q.hopInterval = String(udphop.settings.interval);
+            } else if (hy.udphop) {
                 q.mport = hy.udphop.port;
                 if (hy.udphop.interval) q.hopInterval = hy.udphop.interval;
             }
             if (salamander && salamander.settings && salamander.settings.password) {
-                q.obfs = 'salamander';
+                const ps = String(salamander.settings.packetSize || '').match(/^(\d+)-(\d+)$/);
+                q.obfs = ps ? 'gecko' : 'salamander';
                 q['obfs-password'] = salamander.settings.password;
+                if (ps) { q.minPacketSize = ps[1]; q.maxPacketSize = ps[2]; }
             }
-            const fmStr = _serializeFinalMaskForUri(ss, { dropUdpSalamander: !!salamander });
+            const fmStr = _serializeFinalMaskForUri(ss, {
+                dropUdpSalamander: !!(salamander && salamander.settings && salamander.settings.password),
+                dropUdpHop: !!(udphop && udphop.settings && udphop.settings.remotePorts),
+                dropBrutal: !!(bwDown || bwUp)
+            });
             if (fmStr) q.fm = fmStr;
 
             const queryStr = buildQuery(q);
