@@ -109,6 +109,39 @@ ENABLED_FLAG="$DATADIR/enabled"
 # selected network mode currently excludes the active interface.
 NETWORK_PAUSED_FLAG="$RUN_DIR/network_paused"
 TRIGGER_SUPPRESSED_FLAG="$RUN_DIR/trigger_suppressed"
+# Trigger rules compiled by the WebUI, one per line, first match wins:
+#   id|networkMode|subId|ssids|action|config|hash
+# networkMode: 0 any network, 1 Wi-Fi/Ethernet, 2 mobile data.
+# subId: "auto" or a subscription id (mode 2 only).
+# ssids: "*" or comma-separated base64 SSIDs (mode 1 only).
+# action: "start" runs the engine, "stop" keeps it off on that network.
+# config: "-" = the Dashboard selection ($CONFIG_NAME), otherwise a file name
+#         inside TRIGGER_CONFIG_DIR generated for that rule's own node.
+# hash: opaque, only read back by the WebUI to skip unchanged rewrites.
+TRIGGER_RULES_FILE="$DATADIR/trigger_rules.list"
+TRIGGER_CONFIG_DIR="$DATADIR/trigger_configs"
+# What the running engine was launched with: "rule|networkMode|config path".
+# The rule is empty when the trigger is off (manual Start).
+ENGINE_TARGET_FILE="$RUN_DIR/engine_target"
+# Network/target readiness probe (see proxy_target_ready).
+TARGET_READY_FILE="$RUN_DIR/target_ready"
+TARGET_PROBE_FILE="$RUN_DIR/target_probe"
+# Written by the trigger_info job for the WebUI's "current network" line.
+TRIGGER_INFO_FILE="$RUN_DIR/trigger_info"
+# Set once the boot sequencer has prepared /dev/net/tun. Until then the
+# passive trigger must not start Xray on its own.
+BOOT_DONE_FLAG="$RUN_DIR/boot_done"
+# Exists while the passive trigger is on and not suppressed by a manual Stop.
+# Maintained by the control loop so the interface monitor can test it without
+# decoding settings on every route event.
+TRIGGER_ARMED_FLAG="$RUN_DIR/trigger_armed"
+# Last trigger decision acted on, and a pending one waiting to settle.
+TRIGGER_DECISION_FILE="$RUN_DIR/trigger_decision"
+TRIGGER_SETTLE_FILE="$RUN_DIR/trigger_settle"
+TRIGGER_TIMER_FILE="$RUN_DIR/trigger_timer.pid"
+# One `dumpsys connectivity` snapshot shared by every lookup of one evaluation
+# (first line: epoch seconds it was taken).
+CONN_DUMP_FILE="$RUN_DIR/connectivity.dump"
 
 # Runtime state files (tmpfs; cleared on every boot)
 PIDFILE="$RUN_DIR/xray.pid"
@@ -305,7 +338,17 @@ PLAIN_POOL_PORT="80"
 # UI heartbeat. See monitor_network_latency().
 LATENCY_INTERVAL=2
 LATENCY_HB_TIMEOUT=15
-TARGET_WAIT_TIMEOUT=60
+# Upper bound for the background readiness probe. The probe never blocks the
+# control loop; when it gives up the engine starts anyway (fail open), since
+# the selected network already has a usable default route.
+TARGET_WAIT_TIMEOUT=30
+# A network-driven trigger decision (start/stop/switch) must hold this long
+# before it is acted on, so a Wi-Fi <-> mobile handover that flaps for a few
+# seconds does not stop and rebuild the engine several times.
+TRIGGER_SETTLE_SECONDS=3
+# Max age of a cached connectivity dump. Every evaluation also drops the cache
+# first, so this only bounds reuse inside one long job.
+CONN_DUMP_TTL=2
 
 # ===========================================================================
 # 2. Settings helpers
@@ -350,56 +393,78 @@ query_trigger_settings() {
     query_json_file "$TRIGGER_FILE" "$1"
 }
 
-# Trigger settings override the legacy fields when the standalone file exists;
-# the fallback keeps upgrades from changing behavior before the user saves the
-# new Trigger section once.
-effective_network_mode() {
+# Legacy single-trigger fields. Builds before trigger rules stored one network
+# mode / SIM pair; they are still honoured until the WebUI writes the rules.
+legacy_trigger_mode() {
     local mode
     if [ -s "$TRIGGER_FILE" ]; then
-        if ! network_trigger_enabled; then
-            printf '0\n'
-            return 0
-        fi
         mode="$(query_trigger_settings networkMode 2>/dev/null)"
-        case "$mode" in
-            0|1|2) printf '%s\n' "$mode"; return 0 ;;
-        esac
-        printf '0\n'
-        return 0
+    else
+        mode="$(query_settings networkMode 2>/dev/null)"
     fi
-    mode="$(query_settings networkMode 2>/dev/null)"
     case "$mode" in
-        0|1|2) printf '%s\n' "$mode"; return 0 ;;
+        0|1|2) printf '%s\n' "$mode" ;;
+        *) printf '0\n' ;;
     esac
-    printf '0\n'
 }
 
-effective_mobile_data_sub_id() {
+legacy_trigger_sub_id() {
     local selected
     if [ -s "$TRIGGER_FILE" ]; then
-        if ! network_trigger_enabled; then
-            printf 'auto\n'
-            return 0
-        fi
         selected="$(query_trigger_settings mobileDataSubId 2>/dev/null)"
-        case "$selected" in
-            auto) printf '%s\n' "$selected"; return 0 ;;
-            ''|*[!0-9]*) ;;
-            *) printf '%s\n' "$selected"; return 0 ;;
-        esac
-        printf 'auto\n'
-        return 0
+    else
+        selected="$(query_settings mobileDataSubId 2>/dev/null)"
     fi
-    selected="$(query_settings mobileDataSubId 2>/dev/null)"
     case "$selected" in
-        auto) printf '%s\n' "$selected"; return 0 ;;
-        ''|*[!0-9]*) ;;
-        *) printf '%s\n' "$selected"; return 0 ;;
+        ''|auto|*[!0-9]*) printf 'auto\n' ;;
+        *) printf '%s\n' "$selected" ;;
     esac
-    printf 'auto\n'
 }
 
+# Network mode used by apply_routing_rules(): the mode of the trigger rule the
+# engine was launched for. Manual runs (trigger off) proxy every network.
+effective_network_mode() {
+    local mode=""
+    network_trigger_enabled || { printf '0\n'; return 0; }
+    if [ -s "$ENGINE_TARGET_FILE" ]; then
+        mode=$(cut -d'|' -f2 < "$ENGINE_TARGET_FILE" 2>/dev/null)
+    elif [ ! -s "$TRIGGER_RULES_FILE" ]; then
+        mode=$(legacy_trigger_mode)
+    fi
+    case "$mode" in
+        0|1|2) printf '%s\n' "$mode" ;;
+        *) printf '0\n' ;;
+    esac
+}
+
+# Cached by the control loop (TRIGGER_ON, see refresh_trigger_state): the
+# answer only changes when the WebUI saves, and every save path goes through a
+# control-loop command that refreshes it. Other processes decode the file.
 network_trigger_enabled() {
+    case "$TRIGGER_ON" in
+        true) return 0 ;;
+        false) return 1 ;;
+    esac
+    network_trigger_enabled_raw
+}
+
+# Re-reads the trigger switch in the control loop and publishes the armed
+# state for the interface monitor.
+refresh_trigger_state() {
+    TRIGGER_ON=""
+    if network_trigger_enabled_raw; then
+        TRIGGER_ON=true
+    else
+        TRIGGER_ON=false
+    fi
+    if [ "$TRIGGER_ON" = true ] && [ ! -f "$TRIGGER_SUPPRESSED_FLAG" ]; then
+        touch "$TRIGGER_ARMED_FLAG"
+    else
+        rm -f "$TRIGGER_ARMED_FLAG"
+    fi
+}
+
+network_trigger_enabled_raw() {
     local enabled
     if [ -s "$TRIGGER_FILE" ]; then
         enabled="$(query_trigger_settings enabled 2>/dev/null)"
@@ -567,15 +632,45 @@ detect_auto_table() {
 # netd names each network's routing table after its interface, so the table
 # name from the rule is the interface name. If `ip` printed a bare number
 # instead (name not resolved), map it back through rt_tables.
+# `dumpsys connectivity` is expensive (system_server serialises the whole
+# connectivity state); a single route event used to run it 4-6 times. Lookups
+# share one snapshot instead. Callers that start a new evaluation drop it with
+# invalidate_connectivity_cache so a handover is never judged on stale data.
+connectivity_dump_file() {
+    local now ts tmp
+    now=$(date +%s)
+    if [ -s "$CONN_DUMP_FILE" ] && read -r ts < "$CONN_DUMP_FILE" \
+        && [ "$ts" -le "$now" ] 2>/dev/null \
+        && [ $((now - ts)) -lt "$CONN_DUMP_TTL" ]; then
+        printf '%s\n' "$CONN_DUMP_FILE"
+        return 0
+    fi
+    tmp=$(mktemp "$CONN_DUMP_FILE.XXXXXX" 2>/dev/null) || tmp="$CONN_DUMP_FILE.tmp.$$"
+    {
+        printf '%s\n' "$now"
+        /system/bin/dumpsys connectivity </dev/null 2>/dev/null
+    } > "$tmp" && mv -f "$tmp" "$CONN_DUMP_FILE"
+    rm -f "$tmp" 2>/dev/null
+    printf '%s\n' "$CONN_DUMP_FILE"
+}
+
+invalidate_connectivity_cache() {
+    rm -f "$CONN_DUMP_FILE"
+}
+
+get_active_network_id() {
+    sed -n 's/^Active default network: \([0-9][0-9]*\)$/\1/p' \
+        "$(connectivity_dump_file)" 2>/dev/null | head -n 1
+}
+
 get_connectivity_active_interface() {
-    local net_id
-    net_id=$(/system/bin/dumpsys connectivity 2>/dev/null \
-        | sed -n 's/^Active default network: \([0-9][0-9]*\)$/\1/p' \
+    local net_id dump
+    dump=$(connectivity_dump_file)
+    net_id=$(sed -n 's/^Active default network: \([0-9][0-9]*\)$/\1/p' "$dump" 2>/dev/null \
         | head -n 1)
     [ -n "$net_id" ] || return 1
 
-    /system/bin/dumpsys connectivity 2>/dev/null \
-        | awk -v id="$net_id" '
+    awk -v id="$net_id" '
             index($0, "NetworkAgentInfo{network{" id "}") { capture=1 }
             capture {
                 pos=index($0, "InterfaceName: ")
@@ -587,7 +682,7 @@ get_connectivity_active_interface() {
                 }
             }
             capture && /^  NetworkAgentInfo/ && index($0, "NetworkAgentInfo{network{" id "}") == 0 { exit }
-        ' \
+        ' "$dump" 2>/dev/null \
         | head -n 1
 }
 
@@ -757,45 +852,127 @@ is_mobile_data_iface() {
 }
 
 # Android's network agent includes the subscription id that owns each mobile
-# interface. This lets the Network tab select SIM 1/2 without writing Android's
+# interface. This lets trigger rules select SIM 1/2 without writing Android's
 # telephony settings or forcing a data-SIM switch behind the user's back.
 mobile_iface_sub_id() {
     local iface="$1"
-    /system/bin/dumpsys connectivity 2>/dev/null \
-        | grep -F "InterfaceName: $iface " \
+    grep -F "InterfaceName: $iface " "$(connectivity_dump_file)" 2>/dev/null \
         | sed -n 's/.*mSubId = \([0-9][0-9]*\).*/\1/p' \
         | head -n 1
 }
 
-mobile_iface_matches_selected_sub() {
-    local iface="$1" selected actual
-    selected="$(effective_mobile_data_sub_id)"
-    case "$selected" in
-        ''|auto) return 0 ;;
-        *[!0-9]*) return 1 ;;
+# SSID of the Wi-Fi network behind $1. The connectivity dump carries it in the
+# network's capabilities (Android 10+); older builds only expose it through
+# the Wi-Fi service. Prints nothing for hidden/unknown SSIDs.
+current_wifi_ssid() {
+    local iface="$1" ssid
+    ssid=$(grep -F "InterfaceName: $iface " "$(connectivity_dump_file)" 2>/dev/null \
+        | sed -n 's/.*SSID: "\([^"]*\)".*/\1/p' \
+        | head -n 1)
+    if [ -z "$ssid" ]; then
+        ssid=$(/system/bin/cmd wifi status </dev/null 2>/dev/null \
+            | sed -n 's/.*connected to "\([^"]*\)".*/\1/p' \
+            | head -n 1)
+    fi
+    if [ -z "$ssid" ]; then
+        ssid=$(/system/bin/dumpsys wifi </dev/null 2>/dev/null \
+            | sed -n 's/.*mWifiInfo SSID: "\([^"]*\)".*/\1/p' \
+            | head -n 1)
+    fi
+    case "$ssid" in
+        '<unknown ssid>') ssid="" ;;
     esac
-    actual=$(mobile_iface_sub_id "$iface")
-    [ -n "$actual" ] && [ "$actual" = "$selected" ]
+    printf '%s\n' "$ssid"
 }
 
-# Whether the selected Network-tab mode permits traffic on the system's
-# current default interface. An absent interface means netd has not completed
-# the handover yet; keep Xray stopped until a usable network is published.
-network_mode_allows_interface() {
-    local iface="$1" mode
-    [ -n "$iface" ] || return 1
-    mode="$(effective_network_mode)"
+# Rule lines from TRIGGER_RULES_FILE, or one synthesized rule from the legacy
+# fields when the WebUI has not written rules yet.
+trigger_rules_lines() {
+    if [ -s "$TRIGGER_RULES_FILE" ]; then
+        tr -d '\r' < "$TRIGGER_RULES_FILE"
+        return 0
+    fi
+    printf 'legacy|%s|%s|*|start|-|\n' "$(legacy_trigger_mode)" "$(legacy_trigger_sub_id)"
+}
+
+# trigger_rule_matches <iface> <networkMode> <subId> <ssids>
+trigger_rule_matches() {
+    local iface="$1" mode="$2" sub="$3" ssids="$4" actual ssid enc
     case "$mode" in
+        0) return 0 ;;
         1)
-            if is_mobile_data_iface "$iface"; then return 1; fi
-            return 0
+            is_mobile_data_iface "$iface" && return 1
+            case "$ssids" in
+                ''|'*') return 0 ;;
+            esac
+            ssid=$(current_wifi_ssid "$iface")
+            [ -n "$ssid" ] || return 1
+            enc=$(printf '%s' "$ssid" | base64 2>/dev/null | tr -d '\n\r ')
+            case ",$ssids," in
+                *",$enc,"*) return 0 ;;
+            esac
+            return 1
             ;;
         2)
             is_mobile_data_iface "$iface" || return 1
-            mobile_iface_matches_selected_sub "$iface"
+            case "$sub" in
+                ''|auto) return 0 ;;
+                *[!0-9]*) return 1 ;;
+            esac
+            actual=$(mobile_iface_sub_id "$iface")
+            [ -n "$actual" ] && [ "$actual" = "$sub" ]
             ;;
-        *) return 0 ;;
+        *) return 1 ;;
     esac
+}
+
+# Prints "id|networkMode|action|config" for the first rule matching <iface>.
+trigger_match_for_iface() {
+    local iface="$1" id mode sub ssids action cfg _hash
+    [ -n "$iface" ] || return 1
+    while IFS='|' read -r id mode sub ssids action cfg _hash; do
+        case "$id" in
+            ''|'#'*|*[!A-Za-z0-9_-]*) continue ;;
+        esac
+        if trigger_rule_matches "$iface" "$mode" "$sub" "$ssids"; then
+            printf '%s|%s|%s|%s\n' "$id" "$mode" "${action:-start}" "${cfg:--}"
+            return 0
+        fi
+    done <<EOF
+$(trigger_rules_lines)
+EOF
+    return 1
+}
+
+# Config file for a rule's "config" field. A missing per-rule file (node
+# deleted, generation failed) falls back to the Dashboard selection.
+trigger_config_file() {
+    local name="$1"
+    case "$name" in
+        ''|-) printf '%s\n' "$DATADIR/$CONFIG_NAME"; return 0 ;;
+        .*|*[!A-Za-z0-9_.-]*) ;;
+        *)
+            if [ -s "$TRIGGER_CONFIG_DIR/$name" ]; then
+                printf '%s\n' "$TRIGGER_CONFIG_DIR/$name"
+                return 0
+            fi
+            ;;
+    esac
+    log "trigger config '$name' is missing; using the Dashboard selection" >&2
+    printf '%s\n' "$DATADIR/$CONFIG_NAME"
+}
+
+# Whether the engine may run on <iface>. With the trigger on, the first
+# matching rule decides (action "stop" or no match = not allowed); with the
+# trigger off every network is allowed (manual Start/Stop).
+network_mode_allows_interface() {
+    local iface="$1" match rest
+    [ -n "$iface" ] || return 1
+    network_trigger_enabled || return 0
+    match=$(trigger_match_for_iface "$iface") || return 1
+    rest=${match#*|}
+    rest=${rest#*|}
+    [ "${rest%%|*}" = start ]
 }
 
 network_mode_allows_active() {
@@ -805,48 +982,129 @@ network_mode_allows_active() {
     network_mode_allows_interface "$active"
 }
 
-# Extract the first real remote address from the generated config. Plain-VLESS
-# entries use a loopback dokodemo-door hop, so skip local/TUN addresses and use
-# the tunnel's actual destination instead.
+# Decide what the engine should run right now. Sets ENGINE_RULE, ENGINE_MODE
+# and ENGINE_CFG; returns 1 when nothing may run on the active network (no
+# usable network, no matching rule, or a matching "stop" rule).
+resolve_engine_target() {
+    local active match rest action cfg
+    ENGINE_RULE=""
+    ENGINE_MODE=0
+    ENGINE_CFG="$DATADIR/$CONFIG_NAME"
+    active=$(get_active_interface) || return 1
+    interface_has_usable_route "$active" || return 1
+    network_trigger_enabled || return 0
+    match=$(trigger_match_for_iface "$active") || return 1
+    ENGINE_RULE=${match%%|*}
+    rest=${match#*|}
+    ENGINE_MODE=${rest%%|*}
+    rest=${rest#*|}
+    action=${rest%%|*}
+    cfg=${rest#*|}
+    [ "$action" = start ] || return 1
+    ENGINE_CFG=$(trigger_config_file "$cfg")
+    return 0
+}
+
+engine_target_string() {
+    printf '%s|%s|%s\n' "$ENGINE_RULE" "$ENGINE_MODE" "$ENGINE_CFG"
+}
+
+# Extract the proxy server address from a generated config: the first real
+# remote "address" inside "outbounds" (DNS servers come earlier in the file
+# and must not be mistaken for the proxy). Plain-VLESS entries use a loopback
+# dokodemo-door hop, so local/TUN/fake-IP addresses are skipped.
 proxy_target_from_config() {
-    [ -s "$DATADIR/$CONFIG_NAME" ] || return 1
-    sed -n 's/.*"address"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        "$DATADIR/$CONFIG_NAME" 2>/dev/null \
+    local cfg="${1:-$DATADIR/$CONFIG_NAME}"
+    [ -s "$cfg" ] || return 1
+    tr ',{}[]' '\n\n\n\n\n' < "$cfg" 2>/dev/null \
+        | awk '
+            /"outbounds"[[:space:]]*:/ { inside = 1 }
+            inside && /"address"[[:space:]]*:[[:space:]]*"/ {
+                v = $0
+                sub(/.*"address"[[:space:]]*:[[:space:]]*"/, "", v)
+                sub(/".*/, "", v)
+                print v
+            }' \
         | while read -r target; do
             case "$target" in
-                ''|localhost|127.*|198.18.*|198.19.*|fdfe:*|2001:db8:*) continue ;;
+                ''|localhost|127.*|0.0.0.0|::|::1|198.18.*|198.19.*|fdfe:*|fc00:*|2001:db8:*) continue ;;
                 *) echo "$target"; break ;;
             esac
         done
 }
 
-# Wait for the selected network to be able to reach the proxy endpoint before
-# creating xraytun0 or installing any policy route. This keeps Android's own
-# handover free to complete while the action is pending.
-wait_for_proxy_target() {
-    local target started now elapsed
-    target=$(proxy_target_from_config)
-    [ -n "$target" ] || return 0
-
+# Background readiness probe. Pings the proxy server until it answers; a
+# server that drops ICMP (ping exit 1 = name resolved, packets sent, no echo)
+# counts as reachable after a few tries, and after TARGET_WAIT_TIMEOUT the
+# engine starts anyway. When done it records <key> as ready and asks the
+# control loop to reconcile again.
+probe_proxy_target() {
+    local key="$1" target="$2" started now elapsed rc attempts=0 ping_bin=/system/bin/ping
+    case "$target" in
+        *:*) [ -x /system/bin/ping6 ] && ping_bin=/system/bin/ping6 ;;
+    esac
     started=$(date +%s)
-    log "waiting up to ${TARGET_WAIT_TIMEOUT}s for proxy target $target"
     while :; do
-        if ! network_mode_allows_active; then
-            log "proxy target wait cancelled: active network is no longer eligible"
-            return 1
-        fi
-        if /system/bin/ping -c 1 -W 1 -w 2 "$target" >/dev/null 2>&1; then
+        "$ping_bin" -c 1 -W 1 -w 2 "$target" >/dev/null 2>&1
+        rc=$?
+        attempts=$((attempts + 1))
+        if [ "$rc" -eq 0 ]; then
             log "proxy target reachable: $target"
-            return 0
+            break
+        fi
+        if [ "$rc" -eq 1 ] && [ "$attempts" -ge 3 ]; then
+            log "proxy target $target does not answer ping; route is up, continuing"
+            break
         fi
         now=$(date +%s)
         elapsed=$((now - started))
-        [ "$elapsed" -ge "$TARGET_WAIT_TIMEOUT" ] && break
-        [ $((elapsed % 10)) -eq 0 ] && log "proxy target still unreachable after ${elapsed}s: $target"
+        if [ "$elapsed" -ge "$TARGET_WAIT_TIMEOUT" ]; then
+            log "proxy target $target not confirmed after ${elapsed}s; starting anyway"
+            break
+        fi
         sleep 2
     done
-    log "proxy target did not become reachable within ${TARGET_WAIT_TIMEOUT}s: $target"
+    printf '%s\n' "$key" > "$TARGET_READY_FILE"
+    rm -f "$TARGET_PROBE_FILE"
+    [ -p "$PIPE_FILE" ] && timeout 5 sh -c "printf '%s\\n' network_sync > '$PIPE_FILE'" 2>/dev/null
+    return 0
+}
+
+# Returns 0 when <config> may be launched on the active network now. The
+# first start on a network spawns probe_proxy_target in the background and
+# returns 1; the probe sends network_sync when it is done, so the control loop
+# is never blocked (a blocked loop made Stop time out in the WebUI).
+proxy_target_ready() {
+    local cfg="$1" active key target pid probe_key
+    active=$(get_active_interface) || return 1
+    key="$active|$cfg"
+    [ "$(cat "$TARGET_READY_FILE" 2>/dev/null)" = "$key" ] && return 0
+    target=$(proxy_target_from_config "$cfg")
+    if [ -z "$target" ]; then
+        printf '%s\n' "$key" > "$TARGET_READY_FILE"
+        return 0
+    fi
+    if [ -s "$TARGET_PROBE_FILE" ]; then
+        pid=$(cut -d'|' -f1 < "$TARGET_PROBE_FILE" 2>/dev/null)
+        probe_key=$(cut -d'|' -f2- < "$TARGET_PROBE_FILE" 2>/dev/null)
+        if [ "$pid" -gt 0 ] 2>/dev/null && [ -d "/proc/$pid" ]; then
+            [ "$probe_key" = "$key" ] && return 1
+            kill "$pid" 2>/dev/null
+        fi
+    fi
+    log "waiting up to ${TARGET_WAIT_TIMEOUT}s for proxy target $target on $active"
+    probe_proxy_target "$key" "$target" </dev/null >/dev/null 2>&1 &
+    printf '%s|%s\n' "$!" "$key" > "$TARGET_PROBE_FILE"
     return 1
+}
+
+cancel_target_probe() {
+    local pid
+    if [ -s "$TARGET_PROBE_FILE" ]; then
+        pid=$(cut -d'|' -f1 < "$TARGET_PROBE_FILE" 2>/dev/null)
+        [ "$pid" -gt 0 ] 2>/dev/null && kill "$pid" 2>/dev/null
+    fi
+    rm -f "$TARGET_PROBE_FILE"
 }
 
 # Ask the command loop to reconcile the engine from the parent shell. The
@@ -855,12 +1113,9 @@ wait_for_proxy_target() {
 request_network_reconcile() {
     [ -p "$PIPE_FILE" ] || return 0
     local trigger_armed=false
-    if network_trigger_enabled && [ -s "$DATADIR/$CONFIG_NAME" ] \
-        && [ ! -f "$TRIGGER_SUPPRESSED_FLAG" ]; then
-        touch "$ENABLED_FLAG"
-        trigger_armed=true
-    fi
-    # Boot sequencing owns the first start unless the passive trigger is armed.
+    # The boot sequencer prepares /dev/net/tun first and then reconciles once.
+    [ -f "$BOOT_DONE_FLAG" ] || return 0
+    [ -f "$TRIGGER_ARMED_FLAG" ] && trigger_armed=true
     if ! is_proc_running "xray" && [ ! -f "$NETWORK_PAUSED_FLAG" ] \
         && [ "$trigger_armed" != true ]; then
         return 0
@@ -868,11 +1123,37 @@ request_network_reconcile() {
     timeout 2 sh -c "printf '%s\\n' network_sync > '$PIPE_FILE'" 2>/dev/null || true
 }
 
-# A passive trigger owns the engine only while its selected network is active.
-# Manual Start/Stop remains explicit when the trigger is disabled.
-trigger_should_run() {
-    network_trigger_enabled || return 1
-    network_mode_allows_active
+# Snapshot for the WebUI: the active network and the rule that matches it.
+write_trigger_info() {
+    local active="" kind=none ssid="" sub="" usable=false match="" tmp
+    if active=$(get_active_interface); then
+        interface_has_usable_route "$active" && usable=true
+        if is_mobile_data_iface "$active"; then
+            kind=mobile
+            sub=$(mobile_iface_sub_id "$active")
+        else
+            kind=wifi
+            ssid=$(current_wifi_ssid "$active")
+        fi
+        if network_trigger_enabled; then
+            match=$(trigger_match_for_iface "$active") || match=""
+        fi
+    else
+        active=""
+    fi
+    tmp="$TRIGGER_INFO_FILE.tmp"
+    {
+        printf 'iface=%s\n' "$active"
+        printf 'kind=%s\n' "$kind"
+        printf 'usable=%s\n' "$usable"
+        printf 'subid=%s\n' "$sub"
+        printf 'ssid64=%s\n' "$(printf '%s' "$ssid" | base64 2>/dev/null | tr -d '\n\r ')"
+        printf 'trigger=%s\n' "$(network_trigger_enabled && echo on || echo off)"
+        printf 'suppressed=%s\n' "$([ -f "$TRIGGER_SUPPRESSED_FLAG" ] && echo true || echo false)"
+        printf 'match=%s\n' "$match"
+        printf 'engine=%s\n' "$(cat "$ENGINE_TARGET_FILE" 2>/dev/null)"
+        printf 'pending=%s\n' "$([ -s "$TARGET_PROBE_FILE" ] && echo true || echo false)"
+    } > "$tmp" && mv -f "$tmp" "$TRIGGER_INFO_FILE"
 }
 
 # Hunter state. Previously every mismatch fired another radio restart with no
@@ -1101,8 +1382,21 @@ ula_remove() {
 #  * Events are debounced. A single Wi-Fi/mobile handover emits dozens of
 #    route messages, and each one used to fork `ip route get` + grep + awk.
 #    We now drain the burst and act once it goes quiet.
+# Identity of the current network for de-duplicating reconcile requests:
+# Android assigns a new netId to every (re)connected network, so a different
+# Wi-Fi, a SIM switch or a reconnect all change it, while the IPv6 RAs, DHCP
+# renewals and our own rule edits that flood `ip monitor` do not.
+network_signature() {
+    local act="$1" up="$2" usable=0
+    [ -n "$act" ] && interface_has_usable_route "$act" && usable=1
+    printf '%s|%s|%s|%s\n' "$(get_active_network_id)" "$act" "$up" "$usable"
+}
+
 monitor_net_interfaces() {
-    local cur_act new_act cur_up new_up line drained
+    local cur_act new_act cur_up new_up line drained cur_sig new_sig
+
+    # The control loop's cached trigger switch would go stale in this child.
+    TRIGGER_ON=""
 
     rm -f "$IFACE_EVENT_PIPE"
     mkfifo "$IFACE_EVENT_PIPE" 2>/dev/null || return 1
@@ -1113,8 +1407,10 @@ monitor_net_interfaces() {
     # Two interfaces are tracked: the system's active one (ULA decoy, IP
     # hunter, address info) and the upstream one the fwmark rule points at.
     # They are the same unless "upstreamIface" pins a specific interface.
+    invalidate_connectivity_cache
     cur_act=$(get_active_interface) || cur_act=""
     cur_up=$(get_upstream_interface) || cur_up=""
+    cur_sig=$(network_signature "$cur_act" "$cur_up")
     if [ -n "$cur_act" ] || [ -n "$cur_up" ]; then
         log "initial active interface: ${cur_act:-none}, upstream: ${cur_up:-none}"
         # Do not install an upstream rule during boot just because an
@@ -1143,31 +1439,50 @@ monitor_net_interfaces() {
             drained=$((drained + 1))
         done
 
+        # One fresh connectivity snapshot per burst, shared by every lookup.
+        invalidate_connectivity_cache
         new_act=$(get_active_interface) || new_act=""
         new_up=$(get_upstream_interface) || new_up=""
+        new_sig=$(network_signature "$new_act" "$new_up")
 
         if [ "$new_act" = "$cur_act" ] && [ "$new_up" = "$cur_up" ]; then
             # Same interfaces, but netd/IpClient may have flushed addresses
             # during a reconnect: re-assert the ULA (no-op if present or if
             # the feature is off).
             ula_apply "$cur_act"
-            request_network_reconcile
+            # Only a real network change (new netId, default route gained or
+            # lost) is worth a reconcile; plain route churn is not.
+            if [ "$new_sig" != "$cur_sig" ]; then
+                cur_sig="$new_sig"
+                rm -f "$TARGET_READY_FILE"
+                request_network_reconcile
+            fi
             continue
         fi
+        cur_sig="$new_sig"
 
         if [ -z "$new_act" ] && [ -z "$new_up" ]; then
             log "network interface disconnected"
             cur_act=""
             cur_up=""
-            rm -f "$ADDR_INFO_FILE"
+            rm -f "$ADDR_INFO_FILE" "$TARGET_READY_FILE"
             request_network_reconcile
             continue
         fi
 
-        if [ "$new_up" != "$cur_up" ] && [ -n "$new_up" ] \
-            && is_proc_running "xray" && network_mode_allows_active; then
-            log "upstream interface changed: ${cur_up:-none} -> $new_up"
-            if apply_mark_rule "$new_up"; then
+        # apply_mark_rule refuses an interface without a usable default
+        # route; whether the network is allowed at all is decided by the
+        # control loop (network_sync) right after this.
+        if [ "$new_up" != "$cur_up" ]; then
+            if [ -n "$new_up" ] && is_proc_running "xray"; then
+                log "upstream interface changed: ${cur_up:-none} -> $new_up"
+                if apply_mark_rule "$new_up"; then
+                    cur_up="$new_up"
+                fi
+            else
+                # Nothing to pin while Xray is stopped. Tracking the new value
+                # anyway keeps every later event from being treated as a
+                # change (which used to fire a reconcile per route event).
                 cur_up="$new_up"
             fi
         fi
@@ -1175,6 +1490,8 @@ monitor_net_interfaces() {
         if [ "$new_act" != "$cur_act" ]; then
             log "network interface changed: ${cur_act:-none} -> ${new_act:-none}"
             cur_act="$new_act"
+            # A new network must prove it can reach the proxy again.
+            rm -f "$TARGET_READY_FILE"
             ip_hunt_reset
             if [ -n "$new_act" ]; then
                 ula_apply "$new_act"
@@ -1477,8 +1794,14 @@ monitor_network_latency() {
             break
         fi
 
-        time_res=$("$BINDIR/curl" --socks5-hostname "${TUN_ADDR}:${TUN_PORT}" \
-            -s -w "%{time_starttransfer}" --max-time 3 -o /dev/null "$url" 2>/dev/null)
+        # Nothing listens on the test inbound while Xray is stopped (or the
+        # trigger is waiting for its network): don't spawn curl for nothing.
+        if is_proc_running "xray"; then
+            time_res=$("$BINDIR/curl" --socks5-hostname "${TUN_ADDR}:${TUN_PORT}" \
+                -s -w "%{time_starttransfer}" --max-time 3 -o /dev/null "$url" 2>/dev/null)
+        else
+            time_res=""
+        fi
         printf '%s' "$time_res" > "$TIME_RES_FILE"
         sleep "$LATENCY_INTERVAL"
     done
@@ -2115,50 +2438,72 @@ clear_routing_rules() {
 # 8. Command loop
 # ===========================================================================
 
-start_xray() {
+# Launches xray for ENGINE_CFG through openxtun and records what it runs.
+# openxtun opens /dev/net/tun, ioctl(TUNSETIFF) into $TUN_NAME, sets
+# XRAY_TUN_FD, then execvp's into xray (same pid — exec doesn't change it).
+# xray's tun-in inbound reads that fd directly; the interface is
+# non-persistent so it lives and dies with this process.
+launch_xray() {
+    "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$ENGINE_CFG" \
+        </dev/null >"$XRAY_LOG" 2>&1 &
+    XRAY_PID=$!
+    echo "$XRAY_PID" > "$PIDFILE"
+    engine_target_string > "$ENGINE_TARGET_FILE"
+}
+
+# Puts the engine into the "wanted but waiting" state: the user (or the
+# trigger) wants it on, the active network does not allow it right now.
+pause_engine() {
     if is_proc_running "xray"; then
-        if ! network_mode_allows_active; then
-            log "proxy already running on an excluded network; pausing"
-            stop_xray true
-            return 0
+        stop_xray true
+    else
+        touch "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
+        remove_mark_rule
+    fi
+}
+
+start_xray() {
+    if ! resolve_engine_target; then
+        if is_proc_running "xray"; then
+            log "active network is outside the trigger rules; pausing"
+        else
+            log "proxy paused: no usable network or no trigger rule allows the active network"
         fi
-        touch "$ENABLED_FLAG"
-        rm -f "$NETWORK_PAUSED_FLAG"
-        log "xray already running (pid $XRAY_PID)"
+        pause_engine
         return 0
     fi
-    if [ ! -s "$DATADIR/$CONFIG_NAME" ]; then
-        log "refusing to start: $CONFIG_NAME missing or empty"
+    if [ ! -s "$ENGINE_CFG" ]; then
+        log "refusing to start: ${ENGINE_CFG##*/} missing or empty"
         return 1
     fi
 
-    # Keep the user's intent across a Wi-Fi/mobile handover, but do not start
-    # a proxy that cannot be used on the currently selected network. This is
-    # the battery-saving path for "Mobile Data Only" while Wi-Fi is active.
-    if ! network_mode_allows_active; then
-        touch "$NETWORK_PAUSED_FLAG"
-        touch "$ENABLED_FLAG"
-        remove_mark_rule
-        log "proxy paused: active network is outside the selected network mode"
+    if is_proc_running "xray"; then
+        if [ "$(cat "$ENGINE_TARGET_FILE" 2>/dev/null)" = "$(engine_target_string)" ]; then
+            touch "$ENABLED_FLAG"
+            rm -f "$NETWORK_PAUSED_FLAG"
+            log "xray already running (pid $XRAY_PID)"
+            return 0
+        fi
+        switch_engine_target
         return 0
     fi
-    if ! wait_for_proxy_target; then
+
+    # Keep the user's intent across a Wi-Fi/mobile handover, but only launch
+    # once the selected network can reach the proxy (see proxy_target_ready).
+    if ! proxy_target_ready "$ENGINE_CFG"; then
         touch "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
         remove_mark_rule
         return 0
     fi
     rm -f "$NETWORK_PAUSED_FLAG"
 
-    # openxtun opens /dev/net/tun, ioctl(TUNSETIFF) into $TUN_NAME, sets
-    # XRAY_TUN_FD, then execvp's into xray (same pid — exec doesn't change
-    # it). xray's tun-in inbound reads that fd directly; the interface is
-    # non-persistent so it lives and dies with this process.
     "$MODDIR/bin/xhuskydg_helper" logservice flush -c "$LOG_CTRL"
-    "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$DATADIR/$CONFIG_NAME" \
-        </dev/null >"$XRAY_LOG" 2>&1 &
-    XRAY_PID=$!
-    echo "$XRAY_PID" > "$PIDFILE"
-    log "xray (via openxtun, tun=$TUN_NAME) started with pid $XRAY_PID"
+    launch_xray
+    if [ -n "$ENGINE_RULE" ]; then
+        log "xray (via openxtun, tun=$TUN_NAME) started with pid $XRAY_PID for trigger rule $ENGINE_RULE (${ENGINE_CFG##*/})"
+    else
+        log "xray (via openxtun, tun=$TUN_NAME) started with pid $XRAY_PID"
+    fi
 
     mount_proc_with_name "$XRAY_PID" "xray"
     apply_routing_rules
@@ -2173,6 +2518,25 @@ start_xray() {
     start_apps_monitor
     touch "$ENABLED_FLAG"
     return 0
+}
+
+# The running engine no longer matches the rule chosen for the active network
+# (ENGINE_* already resolved). Only the config differs: swap the xray process.
+# The network mode differs too: the routing rules depend on it, so rebuild
+# everything with non-xray traffic held.
+switch_engine_target() {
+    local running running_mode
+    running=$(cat "$ENGINE_TARGET_FILE" 2>/dev/null)
+    running_mode=$(printf '%s' "$running" | cut -d'|' -f2)
+    log "trigger target changed: ${running:-none} -> $(engine_target_string)"
+    if [ "$running_mode" = "$ENGINE_MODE" ]; then
+        restart_xray
+        return 0
+    fi
+    hold_traffic
+    stop_xray true
+    start_xray || log "trigger switch: start failed"
+    release_traffic
 }
 
 stop_xray() {
@@ -2197,10 +2561,12 @@ stop_xray() {
     fi
     XRAY_PID=0
     umount_proc_with_name "xray"
+    rm -f "$ENGINE_TARGET_FILE"
     if [ "$preserve_enabled" = true ]; then
         touch "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
     else
         rm -f "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
+        cancel_target_probe
     fi
     log "xray stopped"
     # Save output from the last run to the log file for later retrieval by the UI.
@@ -2210,28 +2576,33 @@ stop_xray() {
 }
 
 # Swaps the running xray process for a fresh one reading the newly written
-# $CONFIG_NAME, WITHOUT touching iptables/policy routing. Used for "config
-# changed while running" (new node selected, node edited, Xray-level routing
-# rules edited) — none of those touch anything apply_routing_rules reads
-# (advSettings.networkMode / .allowTether / .enableIPv6 and the uid lists),
-# so tearing the rules down and rebuilding them on every node switch was
-# pure overhead and a brief window with no marking/forwarding rules at all.
+# config, WITHOUT touching iptables/policy routing. Used for "config changed
+# while running" (new node selected, node edited, Xray-level routing rules
+# edited, or a trigger rule switching to another node on the same kind of
+# network) — none of those touch anything apply_routing_rules reads, so
+# tearing the rules down and rebuilding them on every node switch was pure
+# overhead and a brief window with no marking/forwarding rules at all.
 # Advanced-settings saves that actually change those fields still go through
 # the full stop+start path so the rules get rebuilt.
 restart_xray() {
-    if [ ! -s "$DATADIR/$CONFIG_NAME" ]; then
-        log "refusing to reload: $CONFIG_NAME missing or empty"
+    if ! resolve_engine_target; then
+        log "reload skipped: no usable network or no trigger rule allows the active network"
+        pause_engine
+        return 0
+    fi
+    if [ ! -s "$ENGINE_CFG" ]; then
+        log "refusing to reload: ${ENGINE_CFG##*/} missing or empty"
         return 1
     fi
-
-    if ! network_mode_allows_active; then
-        if is_proc_running "xray"; then
-            stop_xray true
-        else
-            touch "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
-            remove_mark_rule
-        fi
-        log "reload skipped: active network is outside the selected network mode"
+    # Nothing to swap: a reload must never launch xray without its routing
+    # rules. Start it properly instead.
+    if ! is_proc_running "xray"; then
+        start_xray
+        return $?
+    fi
+    # A different network mode needs the routing rules rebuilt.
+    if [ "$(cut -d'|' -f2 < "$ENGINE_TARGET_FILE" 2>/dev/null)" != "$ENGINE_MODE" ]; then
+        switch_engine_target
         return 0
     fi
 
@@ -2261,22 +2632,77 @@ restart_xray() {
     # route died with the previous process, so configure_tun_iface() below
     # is required even though iptables/ip-rule state is intentionally left
     # untouched.
-    "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$DATADIR/$CONFIG_NAME" \
-        </dev/null >"$XRAY_LOG" 2>&1 &
-    XRAY_PID=$!
-    echo "$XRAY_PID" > "$PIDFILE"
-    log "xray reloaded with pid $XRAY_PID (tun=$TUN_NAME re-created, iptables/ip-rule left untouched)"
+    launch_xray
+    log "xray reloaded with pid $XRAY_PID (${ENGINE_CFG##*/}, tun=$TUN_NAME re-created, iptables/ip-rule left untouched)"
 
     mount_proc_with_name "$XRAY_PID" "xray"
     if ! configure_tun_iface; then
         return 1
     fi
+    rm -f "$NETWORK_PAUSED_FLAG"
     touch "$ENABLED_FLAG"
     return 0
 }
 
+# Sends network_sync after <seconds>. At most one timer is pending.
+schedule_network_sync() {
+    local pid
+    pid=$(cat "$TRIGGER_TIMER_FILE" 2>/dev/null)
+    if [ "$pid" -gt 0 ] 2>/dev/null && [ -d "/proc/$pid" ]; then
+        return 0
+    fi
+    (
+        sleep "$1"
+        rm -f "$TRIGGER_TIMER_FILE"
+        [ -p "$PIPE_FILE" ] && timeout 5 sh -c "printf '%s\\n' network_sync > '$PIPE_FILE'"
+    ) </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$TRIGGER_TIMER_FILE"
+}
+
+# trigger_decision_ready <desired>: 0 when <desired> may be acted on now.
+# The decision already in force is always ready (acting on it is idempotent);
+# a new one must be seen unchanged for TRIGGER_SETTLE_SECONDS first.
+trigger_decision_ready() {
+    local desired="$1" now since pending
+    if [ "$(cat "$TRIGGER_DECISION_FILE" 2>/dev/null)" = "$desired" ]; then
+        rm -f "$TRIGGER_SETTLE_FILE"
+        return 0
+    fi
+    now=$(date +%s)
+    if [ -s "$TRIGGER_SETTLE_FILE" ]; then
+        since=$(cut -d'|' -f1 < "$TRIGGER_SETTLE_FILE" 2>/dev/null)
+        pending=$(cut -d'|' -f2- < "$TRIGGER_SETTLE_FILE" 2>/dev/null)
+        if [ "$pending" = "$desired" ] && [ "$since" -le "$now" ] 2>/dev/null \
+            && [ $((now - since)) -ge "$TRIGGER_SETTLE_SECONDS" ]; then
+            rm -f "$TRIGGER_SETTLE_FILE"
+            printf '%s\n' "$desired" > "$TRIGGER_DECISION_FILE"
+            return 0
+        fi
+        [ "$pending" = "$desired" ] || printf '%s|%s\n' "$now" "$desired" > "$TRIGGER_SETTLE_FILE"
+    else
+        printf '%s|%s\n' "$now" "$desired" > "$TRIGGER_SETTLE_FILE"
+    fi
+    schedule_network_sync "$TRIGGER_SETTLE_SECONDS"
+    return 1
+}
+
+# Explicit commands (Start, settings save) act at once; remember what they
+# chose so the next network_sync does not wait to settle on the same thing.
+record_trigger_decision() {
+    rm -f "$TRIGGER_SETTLE_FILE"
+    if resolve_engine_target; then
+        engine_target_string > "$TRIGGER_DECISION_FILE"
+    else
+        printf 'none\n' > "$TRIGGER_DECISION_FILE"
+    fi
+}
+
 do_job() {
-    local content="$1"
+    local content="$1" desired
+    case "$content" in
+        wait|latency_heartbeat|start_monitor_latency|stop_monitor_latency) ;;
+        *) invalidate_connectivity_cache ;;
+    esac
     case "$content" in
         wait)
             return 0
@@ -2287,27 +2713,38 @@ do_job() {
             return 0
             ;;
         network_sync)
-            if network_trigger_enabled && [ ! -f "$TRIGGER_SUPPRESSED_FLAG" ]; then
-                if trigger_should_run; then
-                    rm -f "$TRIGGER_SUPPRESSED_FLAG"
+            if network_trigger_enabled; then
+                # A manual Stop suppresses the passive trigger until the user
+                # explicitly starts it or saves the Trigger section again.
+                [ -f "$TRIGGER_SUPPRESSED_FLAG" ] && return 0
+                if resolve_engine_target; then
+                    desired=$(engine_target_string)
+                else
+                    desired=none
+                fi
+                # Wait for a new decision to hold before stopping/rebuilding
+                # anything (a timer re-runs network_sync when it has settled).
+                trigger_decision_ready "$desired" || return 0
+                if [ "$desired" != none ]; then
                     touch "$ENABLED_FLAG"
                     if ! is_proc_running "xray"; then
-                        log "passive trigger matched active network; starting engine"
+                        log "trigger rule ${ENGINE_RULE:-?} matches the active network; starting engine"
                         start_xray
+                    elif [ "$(cat "$ENGINE_TARGET_FILE" 2>/dev/null)" != "$(engine_target_string)" ]; then
+                        switch_engine_target
+                    else
+                        rm -f "$NETWORK_PAUSED_FLAG"
                     fi
                 else
                     if is_proc_running "xray"; then
-                        log "passive trigger no longer matches active network; stopping engine"
+                        log "no trigger rule starts the engine on the active network; stopping engine"
                         stop_xray false
                     else
-                        rm -f "$ENABLED_FLAG"
+                        rm -f "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
+                        cancel_target_probe
                         remove_mark_rule
                     fi
                 fi
-            elif network_trigger_enabled; then
-                # A manual Stop suppresses the passive trigger until the user
-                # explicitly starts it or saves the Trigger section again.
-                return 0
             elif [ -f "$ENABLED_FLAG" ]; then
                 if network_mode_allows_active; then
                     if is_proc_running "xray"; then
@@ -2320,12 +2757,11 @@ do_job() {
                             refresh_mark_rule
                         fi
                     else
-                        rm -f "$NETWORK_PAUSED_FLAG"
-                        log "network mode now allows proxy; resuming engine"
+                        log "network is usable again; resuming engine"
                         start_xray
                     fi
                 elif is_proc_running "xray"; then
-                    log "network mode excludes active interface; pausing engine"
+                    log "no usable network; pausing engine"
                     stop_xray true
                 else
                     touch "$NETWORK_PAUSED_FLAG"
@@ -2334,26 +2770,67 @@ do_job() {
             fi
             return 0
             ;;
+        trigger_apply)
+            # Trigger rules or the trigger switch were just saved: re-arm and
+            # act on the active network right away (no settling for an
+            # explicit user action).
+            rm -f "$TRIGGER_SUPPRESSED_FLAG"
+            refresh_trigger_state
+            network_trigger_enabled || return 0
+            record_trigger_decision
+            do_job network_sync
+            return 0
+            ;;
+        trigger_info)
+            refresh_trigger_state
+            write_trigger_info
+            return 0
+            ;;
         start)
             rm -f "$TRIGGER_SUPPRESSED_FLAG"
+            refresh_trigger_state
+            record_trigger_decision
             start_xray
+            return 0
+            ;;
+        force_start)
+            # Dashboard Start: (re)start with freshly written configs and the
+            # routing rules rebuilt, regardless of the previous enabled state.
+            rm -f "$TRIGGER_SUPPRESSED_FLAG"
+            refresh_trigger_state
+            record_trigger_decision
+            touch "$ENABLED_FLAG"
+            hold_traffic
+            stop_xray true
+            start_xray || log "force_start: start failed"
+            release_traffic
             return 0
             ;;
         stop)
             touch "$TRIGGER_SUPPRESSED_FLAG"
+            refresh_trigger_state
+            rm -f "$TRIGGER_DECISION_FILE" "$TRIGGER_SETTLE_FILE"
             stop_xray
             return 0
             ;;
         arm_trigger)
-            rm -f "$TRIGGER_SUPPRESSED_FLAG"
+            rm -f "$TRIGGER_SUPPRESSED_FLAG" "$TRIGGER_DECISION_FILE" "$TRIGGER_SETTLE_FILE"
+            refresh_trigger_state
             if network_trigger_enabled; then
                 touch "$ENABLED_FLAG"
             fi
             return 0
             ;;
         disarm_trigger)
-            touch "$TRIGGER_SUPPRESSED_FLAG"
-            rm -f "$ENABLED_FLAG"
+            # Turning the trigger off leaves the engine as it is: a running
+            # engine keeps running as a manual session, a stopped one stays
+            # stopped. Stop remains the explicit way to turn it off.
+            rm -f "$TRIGGER_SUPPRESSED_FLAG" "$TRIGGER_DECISION_FILE" "$TRIGGER_SETTLE_FILE"
+            refresh_trigger_state
+            if ! is_proc_running "xray"; then
+                rm -f "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
+                cancel_target_probe
+            fi
             return 0
             ;;
         reload_config)
@@ -2363,15 +2840,19 @@ do_job() {
         hard_restart)
             # Full stop+start (rules rebuilt) with all non-xray traffic held
             # for the whole window, so nothing leaks while rules are down.
+            # Settings saves use this: a stopped engine stays stopped.
             local restart_enabled=false
+            refresh_trigger_state
             [ -f "$ENABLED_FLAG" ] && restart_enabled=true
+            is_proc_running "xray" && restart_enabled=true
             if network_trigger_enabled && [ ! -f "$TRIGGER_SUPPRESSED_FLAG" ]; then
                 restart_enabled=true
             fi
             hold_traffic
             if [ "$restart_enabled" = true ]; then
+                record_trigger_decision
                 # Preserve the user's enabled intent if the current network
-                # mode temporarily pauses the engine during a handover.
+                # temporarily pauses the engine during a handover.
                 stop_xray true
                 start_xray || log "hard_restart: start failed"
             else
@@ -2403,6 +2884,14 @@ do_job() {
             return 0
             ;;
         start_monitor_latency)
+            # Re-opening the Latency tab (or the WebUI resuming) used to kill
+            # and respawn the probe every time. Keep a live one and just
+            # refresh its heartbeat.
+            if [ "$LATENCY_MONITOR_PID" -gt 0 ] 2>/dev/null \
+                && [ -d "/proc/$LATENCY_MONITOR_PID" ] && [ -f "$TIME_RES_FILE" ]; then
+                date +%s > "$LATENCY_HB_FILE"
+                return 0
+            fi
             stop_latency_monitor
             monitor_network_latency &
             LATENCY_MONITOR_PID=$!
@@ -2438,6 +2927,7 @@ do_job() {
 # Control loop. Each iteration re-opens the FIFO, which blocks in the kernel
 # until a writer appears — no polling, no wakeups while idle.
 {
+refresh_trigger_state
 while true; do
     if read -r line < "$PIPE_FILE"; then
         if [ -n "$line" ]; then
@@ -2494,7 +2984,14 @@ fi
 # Resume the previous session only if the user actually left the engine
 # running. This used to key off the mere existence of $CONFIG_NAME, so a
 # config that had been explicitly stopped still came back at boot.
-if [ -s "$DATADIR/$CONFIG_NAME" ] && [ -f "$ENABLED_FLAG" ] \
+touch "$BOOT_DONE_FLAG"
+if network_trigger_enabled && [ ! -f "$TRIGGER_SUPPRESSED_FLAG" ]; then
+    # The passive trigger owns the first start: it picks the rule (and the
+    # config) for whatever network is active now.
+    log "passive trigger armed; reconciling with the active network"
+    echo "network_sync" > "$PIPE_FILE"
+    echo "wait"         > "$PIPE_FILE"
+elif [ -s "$DATADIR/$CONFIG_NAME" ] && [ -f "$ENABLED_FLAG" ] \
     && [ ! -f "$TRIGGER_SUPPRESSED_FLAG" ]; then
     log "restoring previous session"
     echo "start" > "$PIPE_FILE"

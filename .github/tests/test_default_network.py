@@ -69,84 +69,210 @@ class DefaultNetworkTests(unittest.TestCase):
         self.assertEqual(self.detect(""), "")
 
 
-class NetworkModeTests(unittest.TestCase):
+def _service_function(source, name):
+    start = source.index(name + "() {\n")
+    end = source.index("\n}", start) + len("\n}")
+    return source[start:end]
+
+
+SERVICE_SOURCE = (Path(__file__).resolve().parents[2] / "service.sh").read_text()
+
+# Stubs for everything that would touch the device. The rule matcher itself,
+# the legacy fallback and the config resolution are the production functions.
+TRIGGER_STUBS = r"""
+log() { :; }
+query_settings() {
+    case "$1" in
+        networkMode) printf '%s\n' "$NETWORK_MODE" ;;
+        mobileDataSubId) printf '%s\n' "$MOBILE_SUB" ;;
+        triggerEnabled) printf '%s\n' "$LEGACY_TRIGGER" ;;
+    esac
+}
+query_trigger_settings() {
+    [ -s "$TRIGGER_FILE" ] || return 0
+    case "$1" in
+        enabled) printf '%s\n' "$TRIGGER_ENABLED" ;;
+        networkMode) printf '%s\n' "$TRIGGER_MODE" ;;
+        mobileDataSubId) printf '%s\n' "$TRIGGER_SUB" ;;
+    esac
+}
+mobile_iface_sub_id() {
+    case "$1" in
+        rmnet_data1) printf '4\n' ;;
+        rmnet_data2) printf '1\n' ;;
+        *) printf '\n' ;;
+    esac
+}
+current_wifi_ssid() { printf '%s\n' "$WIFI_SSID"; }
+"""
+
+TRIGGER_FUNCTIONS = [
+    "is_mobile_data_iface",
+    "network_trigger_enabled",
+    "network_trigger_enabled_raw",
+    "legacy_trigger_mode",
+    "legacy_trigger_sub_id",
+    "effective_network_mode",
+    "trigger_rules_lines",
+    "trigger_rule_matches",
+    "trigger_match_for_iface",
+    "trigger_config_file",
+    "network_mode_allows_interface",
+]
+
+
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+class TriggerRuleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        source = (Path(__file__).resolve().parents[2] / "service.sh").read_text()
+        cls.functions = "\n".join(_service_function(SERVICE_SOURCE, n) for n in TRIGGER_FUNCTIONS)
 
-        def function(name):
-            start = source.index(name + "() {\n")
-            end = source.index("\n}", start) + len("\n}")
-            return source[start:end]
-
-        cls.mobile_detector = function("is_mobile_data_iface")
-        cls.sub_filter = function("mobile_iface_matches_selected_sub")
-        cls.mode_detector = function("network_mode_allows_interface")
-        cls.effective_mode = function("effective_network_mode")
-        cls.effective_sub = function("effective_mobile_data_sub_id")
-        cls.trigger_enabled = function("network_trigger_enabled")
-
-    def allows(self, mode, iface, selected_sub="auto", trigger_mode="", trigger_sub="", trigger_enabled="false"):
-        script = (
-            "query_settings() { case \"$1\" in networkMode) printf '%s\\n' \"$NETWORK_MODE\" ;; mobileDataSubId) printf '%s\\n' \"$MOBILE_SUB\" ;; esac; }\n"
-            + "query_trigger_settings() { case \"$1\" in enabled) printf '%s\\n' \"$TRIGGER_ENABLED\" ;; networkMode) printf '%s\\n' \"$TRIGGER_MODE\" ;; mobileDataSubId) printf '%s\\n' \"$TRIGGER_SUB\" ;; esac; }\n"
-            + "TRIGGER_FILE=\"$TRIGGER_PATH\"; if [ \"$TRIGGER_PRESENT\" != 1 ]; then TRIGGER_FILE=/dev/null; fi\n"
-            + self.mobile_detector
-            + "\n"
-            + self.sub_filter
-            + "\n"
-            + self.trigger_enabled
-            + "\n"
-            + self.effective_mode
-            + "\n"
-            + self.effective_sub
-            + "\n"
-            + "mobile_iface_sub_id() { case \"$1\" in rmnet_data1) printf '4\\n' ;; rmnet_data2) printf '1\\n' ;; *) printf '\\n' ;; esac; }\n"
-            + self.mode_detector
-            + "\nnetwork_mode_allows_interface \"$TEST_IFACE\"\n"
-        )
-        env = os.environ.copy()
-        env["NETWORK_MODE"] = str(mode)
-        env["TEST_IFACE"] = iface
-        env["MOBILE_SUB"] = selected_sub
-        env["TRIGGER_MODE"] = trigger_mode
-        env["TRIGGER_SUB"] = trigger_sub
-        env["TRIGGER_ENABLED"] = trigger_enabled
-        env["TRIGGER_PRESENT"] = "1" if trigger_mode else "0"
-        with tempfile.TemporaryDirectory() as trigger_dir:
-            env["TRIGGER_PATH"] = str(Path(trigger_dir) / "trigger.base64")
-            if trigger_mode:
-                Path(env["TRIGGER_PATH"]).write_text("{}")
+    def run_shell(self, body, rules=None, trigger=None, configs=(), **env_overrides):
+        with tempfile.TemporaryDirectory() as data_dir:
+            data = Path(data_dir)
+            env = os.environ.copy()
+            env.update({
+                "DATADIR": data_dir,
+                "CONFIG_NAME": "config.v2.json",
+                "TRIGGER_FILE": str(data / "trigger.base64"),
+                "TRIGGER_RULES_FILE": str(data / "trigger_rules.list"),
+                "TRIGGER_CONFIG_DIR": str(data / "trigger_configs"),
+                "ENGINE_TARGET_FILE": str(data / "engine_target"),
+                "NETWORK_MODE": "0",
+                "MOBILE_SUB": "auto",
+                "LEGACY_TRIGGER": "",
+                "TRIGGER_ENABLED": "true",
+                "TRIGGER_MODE": "0",
+                "TRIGGER_SUB": "auto",
+                "WIFI_SSID": "",
+            })
+            env.update({k: str(v) for k, v in env_overrides.items()})
+            if trigger is not None:
+                (data / "trigger.base64").write_text(trigger)
+            if rules is not None:
+                (data / "trigger_rules.list").write_text("".join(line + "\n" for line in rules))
+            if configs:
+                (data / "trigger_configs").mkdir()
+                for name in configs:
+                    (data / "trigger_configs" / name).write_text("{}")
+            script = TRIGGER_STUBS + self.functions + "\n" + body + "\n"
             return subprocess.run(
                 [shutil.which("sh"), "-c", script],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=5,
-            ).returncode == 0
+                env=env, capture_output=True, text=True, timeout=10,
+            )
 
-    def test_mobile_only_allows_rmnet(self):
-        self.assertTrue(self.allows(2, "rmnet_data2"))
+    def match(self, iface, rules, **env):
+        result = self.run_shell('trigger_match_for_iface "$IFACE"', rules=rules, trigger="{}", IFACE=iface, **env)
+        return result.stdout.strip() if result.returncode == 0 else None
 
-    def test_mobile_only_bypasses_wifi(self):
-        self.assertFalse(self.allows(2, "wlan0"))
+    def allows(self, iface, **kwargs):
+        rules = kwargs.pop("rules", None)
+        trigger = kwargs.pop("trigger", "{}")
+        result = self.run_shell('network_mode_allows_interface "$IFACE"', rules=rules, trigger=trigger, IFACE=iface, **kwargs)
+        return result.returncode == 0
 
-    def test_wifi_only_bypasses_mobile(self):
-        self.assertFalse(self.allows(1, "rmnet_data2"))
+    RULES = [
+        "home|1|auto|" + b64("Nhà Tôi 5G") + "," + b64("Office") + "|start|home.json|abc",
+        "sim2|2|4|*|start|sim2.json|def",
+        "cafe|1|auto|" + b64("Cafe") + "|stop|-|",
+        "any|0|auto|*|start|-|",
+    ]
 
-    def test_wifi_only_allows_ethernet(self):
-        self.assertTrue(self.allows(1, "wlan0"))
+    def test_ssid_rule_selects_its_own_config(self):
+        self.assertEqual(self.match("wlan0", self.RULES, WIFI_SSID="Nhà Tôi 5G"), "home|1|start|home.json")
+        self.assertEqual(self.match("wlan0", self.RULES, WIFI_SSID="Office"), "home|1|start|home.json")
 
-    def test_mobile_only_can_select_sim_subscription(self):
-        self.assertTrue(self.allows(2, "rmnet_data1", "4"))
-        self.assertFalse(self.allows(2, "rmnet_data2", "4"))
+    def test_first_matching_rule_wins(self):
+        self.assertEqual(self.match("wlan0", self.RULES, WIFI_SSID="Cafe"), "cafe|1|stop|-")
+        self.assertEqual(self.match("wlan0", self.RULES, WIFI_SSID="Elsewhere"), "any|0|start|-")
 
-    def test_standalone_trigger_network_overrides_legacy_setting(self):
-        self.assertTrue(self.allows(0, "rmnet_data1", "auto", "2", "4", "true"))
-        self.assertFalse(self.allows(0, "rmnet_data2", "auto", "2", "4", "true"))
+    def test_sim_rule_matches_only_that_subscription(self):
+        self.assertEqual(self.match("rmnet_data1", self.RULES), "sim2|2|start|sim2.json")
+        self.assertEqual(self.match("rmnet_data2", self.RULES), "any|0|start|-")
+
+    def test_wifi_rule_never_matches_mobile_data(self):
+        rules = ["wifi|1|auto|*|start|-|"]
+        self.assertIsNone(self.match("rmnet_data1", rules))
+        self.assertEqual(self.match("eth0", rules), "wifi|1|start|-")
+
+    def test_unknown_ssid_does_not_match_ssid_rule(self):
+        self.assertIsNone(self.match("wlan0", self.RULES[:1], WIFI_SSID=""))
+
+    def test_stop_rule_or_no_match_blocks_the_engine(self):
+        self.assertFalse(self.allows("wlan0", rules=self.RULES, WIFI_SSID="Cafe"))
+        self.assertFalse(self.allows("rmnet_data2", rules=self.RULES[:3]))
+        self.assertTrue(self.allows("rmnet_data1", rules=self.RULES))
+
+    def test_malformed_rule_lines_are_ignored(self):
+        rules = ["../evil|0|auto|*|start|-|", "", "# comment", "ok|0|auto|*|start|-|"]
+        self.assertEqual(self.match("wlan0", rules), "ok|0|start|-")
 
     def test_disabled_trigger_does_not_restrict_manual_network(self):
-        self.assertTrue(self.allows(2, "wlan0", "4", "2", "4", "false"))
+        self.assertTrue(self.allows("wlan0", rules=["m|2|4|*|start|-|"], TRIGGER_ENABLED="false"))
+
+    def test_legacy_trigger_file_without_rules(self):
+        self.assertTrue(self.allows("rmnet_data1", TRIGGER_MODE="2", TRIGGER_SUB="4"))
+        self.assertFalse(self.allows("rmnet_data2", TRIGGER_MODE="2", TRIGGER_SUB="4"))
+        self.assertFalse(self.allows("wlan0", TRIGGER_MODE="2"))
+
+    def test_legacy_settings_without_trigger_file(self):
+        self.assertFalse(self.allows("wlan0", trigger=None, NETWORK_MODE="2"))
+        self.assertTrue(self.allows("rmnet_data2", trigger=None, NETWORK_MODE="2"))
+        self.assertFalse(self.allows("rmnet_data2", trigger=None, NETWORK_MODE="1"))
+
+    def test_missing_or_unsafe_rule_config_falls_back_to_dashboard(self):
+        body = 'trigger_config_file home.json; trigger_config_file gone.json; trigger_config_file ../x; trigger_config_file -'
+        result = self.run_shell(body, configs=("home.json",))
+        lines = [Path(line).name for line in result.stdout.split()]
+        self.assertEqual(lines, ["home.json", "config.v2.json", "config.v2.json", "config.v2.json"])
+        self.assertIn("trigger_configs", result.stdout.split()[0])
+
+    def test_routing_mode_follows_running_rule(self):
+        body = 'printf "home|1|/x\\n" > "$ENGINE_TARGET_FILE"; effective_network_mode'
+        result = self.run_shell(body, rules=self.RULES, trigger="{}")
+        self.assertEqual(result.stdout.strip(), "1")
+        result = self.run_shell("effective_network_mode", rules=self.RULES, trigger="{}", TRIGGER_ENABLED="false")
+        self.assertEqual(result.stdout.strip(), "0")
+
+
+class ProxyTargetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.function = _service_function(SERVICE_SOURCE, "proxy_target_from_config")
+
+    def target(self, config_text):
+        with tempfile.TemporaryDirectory() as data_dir:
+            cfg = Path(data_dir) / "config.json"
+            cfg.write_text(config_text)
+            script = self.function + '\nproxy_target_from_config "$CFG"\n'
+            env = dict(os.environ, CFG=str(cfg), DATADIR=data_dir, CONFIG_NAME="x")
+            result = subprocess.run([shutil.which("sh"), "-c", script], env=env,
+                                    capture_output=True, text=True, timeout=5)
+            return result.stdout.strip()
+
+    CONFIG = {
+        "dns": {"servers": [{"address": "8.8.8.8"}, "localhost"]},
+        "inbounds": [{"listen": "127.17.1.3", "port": 808}],
+        "outbounds": [
+            {"tag": "plain", "settings": {"address": "127.18.0.1"}},
+            {"tag": "proxy", "settings": {"vnext": [{"address": "proxy.example.com", "port": 443}]}},
+            {"tag": "direct", "protocol": "freedom"},
+        ],
+    }
+
+    def test_dns_servers_are_not_mistaken_for_the_proxy(self):
+        import json
+        self.assertEqual(self.target(json.dumps(self.CONFIG, indent=2)), "proxy.example.com")
+
+    def test_minified_config(self):
+        import json
+        self.assertEqual(self.target(json.dumps(self.CONFIG)), "proxy.example.com")
+
+    def test_direct_only_config_has_no_target(self):
+        self.assertEqual(self.target('{"outbounds":[{"protocol":"freedom"}]}'), "")
 
 
 class SettingsDecodeTests(unittest.TestCase):

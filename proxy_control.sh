@@ -141,8 +141,20 @@ case "$1" in
     start)   start_proxy ;;
     stop)    stop_proxy ;;
     restart) send_cmd_sync "hard_restart" && echo "restarted" ;;
+    # Dashboard Start: unlike `restart` (used by settings saves, which keeps a
+    # stopped engine stopped) this always (re)starts the engine.
+    force_start) send_cmd_sync "force_start" && echo "started" ;;
     arm_trigger) send_cmd_sync "arm_trigger" && echo "trigger armed" ;;
     disarm_trigger) send_cmd_sync "disarm_trigger" && echo "trigger disarmed" ;;
+    # Re-evaluate the trigger rules against the active network now.
+    trigger_sync) send_cmd_sync "network_sync" && echo "trigger synced" ;;
+    # Rules were saved: re-arm and apply them to the active network now.
+    trigger_apply) send_cmd_sync "trigger_apply" && echo "trigger applied" ;;
+    # key=value snapshot of the active network and the matching rule.
+    trigger_info)
+        send_cmd_sync "trigger_info" || exit 1
+        cat "$RUN_DIR/trigger_info" 2>/dev/null
+        ;;
     reload)  reload_proxy ;;
     status)  get_status ;;
     reapply) send_cmd_sync "apply_cur_iface" ;;
@@ -153,7 +165,7 @@ case "$1" in
     latency_heartbeat)      send_cmd "latency_heartbeat" ;;
     reset_mobile_network)   send_cmd_sync "reset_mobile_network" ;;
     *)
-        echo "usage: $0 {start|stop|restart|reload|status|reapply|arm_trigger|disarm_trigger|start_monitor|stop_monitor|start_monitor_latency|stop_monitor_latency|latency_heartbeat|reset_mobile_network}" >&2
+        echo "usage: $0 {start|force_start|stop|restart|reload|status|reapply|arm_trigger|disarm_trigger|trigger_sync|trigger_apply|trigger_info|start_monitor|stop_monitor|start_monitor_latency|stop_monitor_latency|latency_heartbeat|reset_mobile_network}" >&2
         exit 2
         ;;
 esac
