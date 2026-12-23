@@ -223,6 +223,38 @@ class TriggerRuleTests(unittest.TestCase):
         )
         self.assertEqual(r.stdout.strip().splitlines(), ["Y", "N"])
 
+    def test_464xlat_mobile_iface_recognized(self):
+        rules = ["m1|2|4|*|start|m1.json|"]
+        r = self.run_shell(
+            'is_mobile_data_iface v4-rmnet_data1 && echo Y || echo N',
+            rules=rules,
+            trigger="{}",
+        )
+        self.assertEqual(r.stdout.strip(), "Y")
+
+    def test_mobile_iface_sub_id_parses_android16_dump(self):
+        dump = (
+            "1700000000\n"
+            "Active default network: 120\n"
+            "  NetworkAgentInfo{network{101} lp{{InterfaceName: rmnet_data1 }} "
+            "nc{[ Specifier: <TelephonyNetworkSpecifier [mSubId = 1]> SubscriptionIds: {1} ]}}\n"
+            "  NetworkAgentInfo{network{120}\n"
+            "    lp{{InterfaceName: rmnet_data4 LinkAddresses: [ 10.0.0.2/30 ]}}\n"
+            "    nc{[ Transports: CELLULAR SubscriptionIds: {4} ]}}\n"
+        )
+        fn = _service_function(SERVICE_SOURCE, "mobile_iface_sub_id")
+        with tempfile.TemporaryDirectory() as d:
+            df = Path(d) / "conn.dump"
+            df.write_text(dump)
+            script = (
+                'connectivity_dump_file() { printf "%s\\n" "' + str(df) + '"; }\n'
+                + fn + '\n'
+                + 'mobile_iface_sub_id rmnet_data4\n'
+                + 'mobile_iface_sub_id rmnet_data1\n'
+            )
+            res = subprocess.run([shutil.which("sh"), "-c", script], capture_output=True, text=True, timeout=5)
+            self.assertEqual(res.stdout.strip().splitlines(), ["4", "1"])
+
     def test_disabled_trigger_does_not_restrict_manual_network(self):
         self.assertTrue(self.allows("wlan0", rules=["m|2|4|*|start|-|"], TRIGGER_ENABLED="false"))
 

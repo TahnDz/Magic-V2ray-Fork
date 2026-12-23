@@ -1,3 +1,25 @@
+# Magic V2Ray v1.30.2 Release Notes
+
+Fixes passive network trigger auto-start when switching to 4G SIM 1 / SIM 2
+on Android 16:
+
+- **Fixed Android `mksh` pipe-expansion bug in `resolve_engine_target` and
+  `network_mode_allows_interface`:** Android's `/system/bin/sh` (`mksh`)
+  treats unquoted `|` inside `${match%%|*}` / `${match#*|}` as an
+  extended-glob alternation operator instead of a literal delimiter, which
+  caused every matched trigger rule to resolve to an empty rule/action and
+  refuse to start. Replaced with `IFS='|' read -r`.
+- **Android 14–16 SIM `subId` & 464XLAT support:** `mobile_iface_sub_id`
+  now parses multi-line `NetworkAgentInfo` blocks (`mSubId = N`,
+  `SubscriptionIds: {N}` / `[N]`), falls back to `multi_sim_data_call` and
+  `dumpsys isub`, recognizes `v4-rmnet*`/`v4-ccmni*` 464XLAT interfaces,
+  and accepts IPv6-only default routes in `interface_has_usable_route`.
+- **Dual-SIM & post-Stop handover reliability:** `network_signature` now
+  includes the active SIM `subId`, switching to a different network clears
+  any prior Stop suppression from the previous network, `probe_proxy_target`
+  fails open after 2 attempts / 4 s on ICMP/DNS-blocked 4G SIMs, and
+  port-53 DNS capture respects mobile-only / Wi-Fi-only routing modes.
+
 # Magic V2Ray v1.30.1 Release Notes
 
 Fixes stability, startup speed, latency, DNS and Spoof SNI issues verified

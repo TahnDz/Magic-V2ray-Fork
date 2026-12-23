@@ -361,11 +361,11 @@ LATENCY_HB_TIMEOUT=15
 # Upper bound for the background readiness probe. The probe never blocks the
 # control loop; when it gives up the engine starts anyway (fail open), since
 # the selected network already has a usable default route.
-TARGET_WAIT_TIMEOUT=30
+TARGET_WAIT_TIMEOUT=4
 # A network-driven trigger decision (start/stop/switch) must hold this long
 # before it is acted on, so a Wi-Fi <-> mobile handover that flaps for a few
 # seconds does not stop and rebuild the engine several times.
-TRIGGER_SETTLE_SECONDS=3
+TRIGGER_SETTLE_SECONDS=2
 # Max age of a cached connectivity dump. Every evaluation also drops the cache
 # first, so this only bounds reuse inside one long job.
 CONN_DUMP_TTL=2
@@ -477,7 +477,7 @@ refresh_trigger_state() {
     else
         TRIGGER_ON=false
     fi
-    if [ "$TRIGGER_ON" = true ] && [ ! -f "$TRIGGER_SUPPRESSED_FLAG" ]; then
+    if [ "$TRIGGER_ON" = true ]; then
         touch "$TRIGGER_ARMED_FLAG"
     else
         rm -f "$TRIGGER_ARMED_FLAG"
@@ -755,6 +755,8 @@ interface_has_usable_route() {
     local iface="$1" table
     table=$(read_table_index "$iface") || return 1
     $ip route show table "$table" 2>/dev/null \
+        | grep -qE '(^|[[:space:]])default([[:space:]]|$)' && return 0
+    $ip -6 route show table "$table" 2>/dev/null \
         | grep -qE '(^|[[:space:]])default([[:space:]]|$)'
 }
 
@@ -934,29 +936,127 @@ network_reset() {
 
 is_mobile_data_iface() {
     case "$1" in
-        rmnet*|ccmni*|pdp*|wwan*) return 0 ;;
+        rmnet*|v4-rmnet*|ccmni*|v4-ccmni*|pdp*|v4-pdp*|wwan*|v4-wwan*) return 0 ;;
         *) return 1 ;;
     esac
 }
 
 # Android's network agent includes the subscription id that owns each mobile
-# interface. This lets trigger rules select SIM 1/2 without writing Android's
-# telephony settings or forcing a data-SIM switch behind the user's back.
+# interface. On Android 14-16, NetworkCapabilities (mSubId / SubscriptionIds)
+# and LinkProperties (InterfaceName) can span multiple lines inside each
+# NetworkAgentInfo block, so parse whole blocks and prefer the Active default
+# network. Fall back to multi_sim_data_call / dumpsys isub if omitted.
 mobile_iface_sub_id() {
-    local iface="$1"
-    grep -F "InterfaceName: $iface " "$(connectivity_dump_file)" 2>/dev/null \
-        | sed -n 's/.*mSubId = \([0-9][0-9]*\).*/\1/p' \
-        | head -n 1
+    local iface="$1" dump sub
+    [ -n "$iface" ] || return 1
+    dump=$(connectivity_dump_file)
+    sub=$(awk -v target="$iface" '
+        function flush_block() {
+            if (!in_block) return
+            if (blk_iface == target && blk_sub != "") {
+                if (active_id != "" && blk_id == active_id) {
+                    best = blk_sub
+                } else if (fallback == "") {
+                    fallback = blk_sub
+                }
+            }
+            in_block = 0; blk_id = ""; blk_iface = ""; blk_sub = ""
+        }
+        /^Active default network: [0-9]+$/ {
+            active_id = $4
+            next
+        }
+        /NetworkAgentInfo\{network\{[0-9]+\}/ {
+            flush_block()
+            in_block = 1
+            tmp = $0
+            sub(/.*NetworkAgentInfo\{network\{/, "", tmp)
+            sub(/\}.*/, "", tmp)
+            blk_id = tmp
+        }
+        in_block {
+            if (blk_iface == "" && index($0, "InterfaceName: ")) {
+                v = substr($0, index($0, "InterfaceName: ") + 15)
+                sub(/[[:space:],}\]].*/, "", v)
+                blk_iface = v
+            }
+            if (blk_sub == "" && match($0, /mSubId[[:space:]]*=[[:space:]]*[0-9]+/)) {
+                v = substr($0, RSTART, RLENGTH)
+                sub(/.*=[[:space:]]*/, "", v)
+                if (v + 0 > 0) blk_sub = v
+            }
+            if (blk_sub == "" && match($0, /SubscriptionIds:[[:space:]]*[\[{][0-9]+/)) {
+                v = substr($0, RSTART, RLENGTH)
+                sub(/.*[\[{]/, "", v)
+                if (v + 0 > 0) blk_sub = v
+            }
+        }
+        END {
+            flush_block()
+            if (best != "") print best
+            else if (fallback != "") print fallback
+        }
+    ' "$dump" 2>/dev/null | head -n 1)
+
+    if [ -z "$sub" ]; then
+        sub=$(/system/bin/settings get global multi_sim_data_call </dev/null 2>/dev/null | tr -d '\r\n ')
+        case "$sub" in
+            ''|0|*[!0-9]*) sub="" ;;
+        esac
+    fi
+    if [ -z "$sub" ]; then
+        sub=$(/system/bin/dumpsys isub </dev/null 2>/dev/null \
+            | sed -n 's/.*[Dd]efaultDataSubId[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+            | head -n 1)
+        case "$sub" in
+            ''|0|*[!0-9]*) sub="" ;;
+        esac
+    fi
+    [ -n "$sub" ] && printf '%s\n' "$sub"
 }
 
 # SSID of the Wi-Fi network behind $1. The connectivity dump carries it in the
-# network's capabilities (Android 10+); older builds only expose it through
-# the Wi-Fi service. Prints nothing for hidden/unknown SSIDs.
+# network's capabilities (Android 10+, possibly on a different line from
+# InterfaceName); older builds expose it through the Wi-Fi service.
 current_wifi_ssid() {
-    local iface="$1" ssid
-    ssid=$(grep -F "InterfaceName: $iface " "$(connectivity_dump_file)" 2>/dev/null \
-        | sed -n 's/.*SSID: "\([^"]*\)".*/\1/p' \
-        | head -n 1)
+    local iface="$1" ssid dump
+    dump=$(connectivity_dump_file)
+    ssid=$(awk -v target="$iface" '
+        function flush_block() {
+            if (!in_block) return
+            if (blk_iface == target && blk_ssid != "") {
+                if (active_id != "" && blk_id == active_id) best = blk_ssid
+                else if (fallback == "") fallback = blk_ssid
+            }
+            in_block = 0; blk_id = ""; blk_iface = ""; blk_ssid = ""
+        }
+        /^Active default network: [0-9]+$/ { active_id = $4; next }
+        /NetworkAgentInfo\{network\{[0-9]+\}/ {
+            flush_block()
+            in_block = 1
+            tmp = $0
+            sub(/.*NetworkAgentInfo\{network\{/, "", tmp)
+            sub(/\}.*/, "", tmp)
+            blk_id = tmp
+        }
+        in_block {
+            if (blk_iface == "" && index($0, "InterfaceName: ")) {
+                v = substr($0, index($0, "InterfaceName: ") + 15)
+                sub(/[[:space:],}\]].*/, "", v)
+                blk_iface = v
+            }
+            if (blk_ssid == "" && index($0, "SSID: \"")) {
+                v = substr($0, index($0, "SSID: \"") + 7)
+                sub(/".*/, "", v)
+                blk_ssid = v
+            }
+        }
+        END {
+            flush_block()
+            if (best != "") print best
+            else if (fallback != "") print fallback
+        }
+    ' "$dump" 2>/dev/null | head -n 1)
     if [ -z "$ssid" ]; then
         ssid=$(/system/bin/cmd wifi status </dev/null 2>/dev/null \
             | sed -n 's/.*connected to "\([^"]*\)".*/\1/p' \
@@ -1063,14 +1163,15 @@ manual_start_active_for() {
 }
 
 network_mode_allows_interface() {
-    local iface="$1" match rest
+    local iface="$1" match _id _mode action _cfg
     [ -n "$iface" ] || return 1
     network_trigger_enabled || return 0
     manual_start_active_for "$iface" && return 0
     match=$(trigger_match_for_iface "$iface") || return 1
-    rest=${match#*|}
-    rest=${rest#*|}
-    [ "${rest%%|*}" = start ]
+    IFS='|' read -r _id _mode action _cfg <<EOF
+$match
+EOF
+    [ "$action" = start ]
 }
 
 network_mode_allows_active() {
@@ -1088,18 +1189,18 @@ resolve_engine_target() {
     ENGINE_RULE=""
     ENGINE_MODE=0
     ENGINE_CFG="$DATADIR/$CONFIG_NAME"
-    active=$(get_active_interface) || return 1
-    interface_has_usable_route "$active" || return 1
+    ENGINE_FAIL_REASON=""
+    active=$(get_active_interface) || { ENGINE_FAIL_REASON="no_active_iface"; return 1; }
+    interface_has_usable_route "$active" || { ENGINE_FAIL_REASON="no_usable_route:$active"; return 1; }
     network_trigger_enabled || return 0
     manual_start_active_for "$active" && return 0
-    match=$(trigger_match_for_iface "$active") || return 1
-    ENGINE_RULE=${match%%|*}
-    rest=${match#*|}
-    ENGINE_MODE=${rest%%|*}
-    rest=${rest#*|}
-    action=${rest%%|*}
-    cfg=${rest#*|}
-    [ "$action" = start ] || return 1
+    match=$(trigger_match_for_iface "$active") || { ENGINE_FAIL_REASON="no_matching_rule:$active"; return 1; }
+    # Use IFS='|' read (not ${match%%|*}) because Android mksh treats unquoted
+    # '|' inside parameter-expansion patterns as an extended-glob alternation.
+    IFS='|' read -r ENGINE_RULE ENGINE_MODE action cfg <<EOF
+$match
+EOF
+    [ "$action" = start ] || { ENGINE_FAIL_REASON="stop_rule:$ENGINE_RULE"; return 1; }
     ENGINE_CFG=$(trigger_config_file "$cfg")
     return 0
 }
@@ -1151,8 +1252,8 @@ probe_proxy_target() {
             log "proxy target reachable: $target"
             break
         fi
-        if [ "$rc" -eq 1 ] && [ "$attempts" -ge 3 ]; then
-            log "proxy target $target does not answer ping; route is up, continuing"
+        if [ "$attempts" -ge 2 ]; then
+            log "proxy target $target did not answer ping (rc=$rc); route is up, continuing"
             break
         fi
         now=$(date +%s)
@@ -1161,7 +1262,7 @@ probe_proxy_target() {
             log "proxy target $target not confirmed after ${elapsed}s; starting anyway"
             break
         fi
-        sleep 2
+        sleep 1
     done
     printf '%s\n' "$key" > "$TARGET_READY_FILE"
     rm -f "$TARGET_PROBE_FILE"
@@ -1486,9 +1587,10 @@ ula_remove() {
 # Wi-Fi, a SIM switch or a reconnect all change it, while the IPv6 RAs, DHCP
 # renewals and our own rule edits that flood `ip monitor` do not.
 network_signature() {
-    local act="$1" up="$2" usable=0
+    local act="$1" up="$2" usable=0 sub=""
     [ -n "$act" ] && interface_has_usable_route "$act" && usable=1
-    printf '%s|%s|%s|%s\n' "$(get_active_network_id)" "$act" "$up" "$usable"
+    [ -n "$act" ] && is_mobile_data_iface "$act" && sub=$(mobile_iface_sub_id "$act")
+    printf '%s|%s|%s|%s|%s\n' "$(get_active_network_id)" "$act" "$up" "$usable" "$sub"
 }
 
 monitor_net_interfaces() {
@@ -1552,8 +1654,17 @@ monitor_net_interfaces() {
             # Only a real network change (new netId, default route gained or
             # lost) is worth a reconcile; plain route churn is not.
             if [ "$new_sig" != "$cur_sig" ]; then
+                # Ignore transient empty netId flicker on the same interface/subId
+                case "$new_sig" in
+                    \|*)
+                        if [ "$(printf '%s' "$new_sig" | cut -d'|' -f2-)" = "$(printf '%s' "$cur_sig" | cut -d'|' -f2-)" ]; then
+                            continue
+                        fi
+                        ;;
+                esac
+                log "network signature changed: $cur_sig -> $new_sig"
                 cur_sig="$new_sig"
-                rm -f "$TARGET_READY_FILE"
+                rm -f "$TARGET_READY_FILE" "$MANUAL_START_FLAG" "$TRIGGER_SUPPRESSED_FLAG"
                 request_network_reconcile
             fi
             continue
@@ -1564,7 +1675,7 @@ monitor_net_interfaces() {
             log "network interface disconnected"
             cur_act=""
             cur_up=""
-            rm -f "$ADDR_INFO_FILE" "$TARGET_READY_FILE"
+            rm -f "$ADDR_INFO_FILE" "$TARGET_READY_FILE" "$MANUAL_START_FLAG" "$TRIGGER_SUPPRESSED_FLAG"
             request_network_reconcile
             continue
         fi
@@ -1590,8 +1701,9 @@ monitor_net_interfaces() {
             log "network interface changed: ${cur_act:-none} -> ${new_act:-none}"
             cur_act="$new_act"
             # A new network must prove it can reach the proxy again, and hands
-            # control back to the passive trigger if Start overrode the last one.
-            rm -f "$TARGET_READY_FILE" "$MANUAL_START_FLAG"
+            # control back to the passive trigger (clearing any prior Start/Stop
+            # override from the previous network).
+            rm -f "$TARGET_READY_FILE" "$MANUAL_START_FLAG" "$TRIGGER_SUPPRESSED_FLAG"
             ip_hunt_reset
             if [ -n "$new_act" ]; then
                 ula_apply "$new_act"
@@ -2189,10 +2301,28 @@ apply_routing_rules() {
         for bypass_if in $bypass_iface_list; do
             echo "-A XRAY_MARK -o $bypass_if -j RETURN"
         done
-        for proto in udp tcp; do
-            echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j MARK --set-xmark 1"
-            echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j RETURN"
-        done
+        if [ "$network_mode" = "2" ]; then
+            for mobile_if in rmnet+ v4-rmnet+ ccmni+ v4-ccmni+ pdp+ wwan+; do
+                for proto in udp tcp; do
+                    echo "-A XRAY_MARK -o $mobile_if -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j MARK --set-xmark 1"
+                    echo "-A XRAY_MARK -o $mobile_if -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j RETURN"
+                done
+            done
+        elif [ "$network_mode" = "1" ]; then
+            for mobile_if in rmnet+ v4-rmnet+ ccmni+ v4-ccmni+ pdp+ wwan+; do
+                echo "-A XRAY_MARK -o $mobile_if -p udp --dport 53 -j RETURN"
+                echo "-A XRAY_MARK -o $mobile_if -p tcp --dport 53 -j RETURN"
+            done
+            for proto in udp tcp; do
+                echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j MARK --set-xmark 1"
+                echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j RETURN"
+            done
+        else
+            for proto in udp tcp; do
+                echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j MARK --set-xmark 1"
+                echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j RETURN"
+            done
+        fi
         for cidr in $LAN_SKIP_V4; do
             echo "-A XRAY_MARK -d $cidr -j RETURN"
         done
@@ -2202,14 +2332,16 @@ apply_routing_rules() {
         done
         if [ "$network_mode" = "1" ]; then
             echo "-A XRAY_MARK -o rmnet+ -j RETURN"
+            echo "-A XRAY_MARK -o v4-rmnet+ -j RETURN"
             echo "-A XRAY_MARK -o ccmni+ -j RETURN"
+            echo "-A XRAY_MARK -o v4-ccmni+ -j RETURN"
             echo "-A XRAY_MARK -o pdp+ -j RETURN"
             echo "-A XRAY_MARK -o wwan+ -j RETURN"
             for uid in $XRAY_UID_LIST; do
                 echo "-A XRAY_MARK -m owner --uid-owner $uid -j MARK --set-xmark 1"
             done
         elif [ "$network_mode" = "2" ]; then
-            for mobile_if in rmnet+ ccmni+ pdp+ wwan+; do
+            for mobile_if in rmnet+ v4-rmnet+ ccmni+ v4-ccmni+ pdp+ wwan+; do
                 for uid in $XRAY_UID_LIST; do
                     echo "-A XRAY_MARK -o $mobile_if -m owner --uid-owner $uid -j MARK --set-xmark 1"
                 done
@@ -2299,7 +2431,7 @@ apply_routing_rules() {
                     echo "-A XRAY_MARK -m owner --uid-owner $uid -j MARK --set-xmark 1"
                 done
             elif [ "$network_mode" = "2" ]; then
-                for mobile_if in rmnet+ ccmni+ pdp+ wwan+; do
+                for mobile_if in rmnet+ v4-rmnet+ ccmni+ v4-ccmni+ pdp+ wwan+; do
                     for uid in $XRAY_UID_LIST; do
                         echo "-A XRAY_MARK -o $mobile_if -m owner --uid-owner $uid -j MARK --set-xmark 1"
                     done
@@ -2798,6 +2930,20 @@ do_job() {
                     desired=$(engine_target_string)
                 else
                     desired=none
+                    case "$ENGINE_FAIL_REASON" in
+                        no_active_iface|no_usable_route:*)
+                            # Cellular handover can take 1-3s after the last ip monitor event
+                            # for ConnectivityService/netd to publish default route & rt_tables.
+                            log "trigger: waiting for network ($ENGINE_FAIL_REASON); re-checking in 2s"
+                            schedule_network_sync 2
+                            ;;
+                        no_matching_rule:*)
+                            active_now=${ENGINE_FAIL_REASON#no_matching_rule:}
+                            if is_mobile_data_iface "$active_now"; then
+                                log "trigger: mobile iface $active_now (subId=$(mobile_iface_sub_id "$active_now")) did not match any start rule"
+                            fi
+                            ;;
+                    esac
                 fi
                 # Wait for a new decision to hold before stopping/rebuilding
                 # anything (a timer re-runs network_sync when it has settled).
