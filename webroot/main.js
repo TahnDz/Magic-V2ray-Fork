@@ -6116,12 +6116,16 @@ async function _execNodeProbe(node, pingSpan, mode) {
         }
         const { testIp, testPort, tmpFile, configB64 } = built;
 
+        // Two requests in one curl call: request 1 warms up the proxy/target
+        // TCP tunnel (handshake, decoy, TLS), request 2 measures real RTT on
+        // the reused keep-alive connection.
         const innerCmd = mode === 'http'
             ? `RES=$(${MODDIR}/bin/curl --socks5-hostname ${testIp}:${testPort} -s ` +
-              `-w "%{time_starttransfer}" --max-time 3 -o /dev/null ` +
-              `http://gstatic.com/generate_204 2>/dev/null)`
+              `-w "%{http_code} %{time_starttransfer}\n" --max-time 5 -o /dev/null ` +
+              `http://gstatic.com/generate_204 http://gstatic.com/generate_204 2>/dev/null ` +
+              `| awk 'NR==2 && $1+0>=200 && $1+0<400 {print $2}')`
             : `RES=$(${MODDIR}/bin/curl --socks5-hostname ${testIp}:${testPort} -s ` +
-              `--max-time 3 https://icanhazip.com 2>/dev/null)`;
+              `--max-time 4 https://icanhazip.com 2>/dev/null)`;
 
         // Hard ceiling on the whole probe so a wedged xray or curl cannot
         // hold the slot — or a root process — indefinitely.

@@ -117,6 +117,7 @@ TRIGGER_FUNCTIONS = [
     "trigger_rule_matches",
     "trigger_match_for_iface",
     "trigger_config_file",
+    "manual_start_active_for",
     "network_mode_allows_interface",
 ]
 
@@ -141,6 +142,7 @@ class TriggerRuleTests(unittest.TestCase):
                 "TRIGGER_RULES_FILE": str(data / "trigger_rules.list"),
                 "TRIGGER_CONFIG_DIR": str(data / "trigger_configs"),
                 "ENGINE_TARGET_FILE": str(data / "engine_target"),
+                "MANUAL_START_FLAG": str(data / "manual_start"),
                 "NETWORK_MODE": "0",
                 "MOBILE_SUB": "auto",
                 "LEGACY_TRIGGER": "",
@@ -209,6 +211,17 @@ class TriggerRuleTests(unittest.TestCase):
     def test_malformed_rule_lines_are_ignored(self):
         rules = ["../evil|0|auto|*|start|-|", "", "# comment", "ok|0|auto|*|start|-|"]
         self.assertEqual(self.match("wlan0", rules), "ok|0|start|-")
+
+    def test_manual_start_overrides_trigger_on_current_iface(self):
+        rules = ["m1|2|1|*|start|m1.json|"]
+        self.assertFalse(self.allows("wlan0", rules=rules))
+        r = self.run_shell(
+            'printf wlan0 > "$MANUAL_START_FLAG"; network_mode_allows_interface wlan0 && echo Y || echo N; '
+            'network_mode_allows_interface rmnet_data1 && echo Y || echo N',
+            rules=rules,
+            trigger="{}",
+        )
+        self.assertEqual(r.stdout.strip().splitlines(), ["Y", "N"])
 
     def test_disabled_trigger_does_not_restrict_manual_network(self):
         self.assertTrue(self.allows("wlan0", rules=["m|2|4|*|start|-|"], TRIGGER_ENABLED="false"))

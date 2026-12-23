@@ -54,7 +54,7 @@ send_cmd() {
         echo "service is not running; reboot to recover" >&2
         return 1
     fi
-    if ! timeout 10 sh -c "echo '$cmd' > '$PIPE_FILE'"; then
+    if ! timeout 20 sh -c "echo '$cmd' > '$PIPE_FILE'"; then
         echo "timed out sending '$cmd' to the service" >&2
         return 1
     fi

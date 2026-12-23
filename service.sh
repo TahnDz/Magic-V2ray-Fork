@@ -143,6 +143,7 @@ TRIGGER_TIMER_FILE="$RUN_DIR/trigger_timer.pid"
 # (first line: epoch seconds it was taken).
 CONN_DUMP_FILE="$RUN_DIR/connectivity.dump"
 FAKEDNS_MAPS_FILE="$RUN_DIR/fakedns.maps"
+MANUAL_START_FLAG="$RUN_DIR/manual_start"
 UPSTREAM_PREFIX_V4_FILE="$RUN_DIR/upstream_prefixes.v4"
 UPSTREAM_PREFIX_V6_FILE="$RUN_DIR/upstream_prefixes.v6"
 
@@ -324,9 +325,25 @@ APPS_MONITOR_PID=0
 ip="/system/bin/ip"
 iptables="/system/bin/iptables"
 ip6tables="/system/bin/ip6tables"
+iptables_restore="/system/bin/iptables-restore"
+ip6tables_restore="/system/bin/ip6tables-restore"
 
 RULE_PRIORITY=1000
 FWMARK=255
+# Xray runs as uid 0 (keeping CAP_NET_RAW/CAP_NET_ADMIN for Spoof SNI, decoy222
+# and openxtun) with dedicated gid XRAY_GID so XRAY_MARK stamps EVERY socket it
+# opens (including https+local:// DoHL, quic+local://, decoy222 TTL probes and
+# raw spoof sockets) with FWMARK and routes them straight out the upstream nic.
+XRAY_GID=9999
+
+find_busybox() {
+    local bb
+    for bb in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox /system/bin/busybox; do
+        [ -x "$bb" ] && { printf '%s
+' "$bb"; return 0; }
+    done
+    command -v busybox 2>/dev/null
+}
 TUN_NAME="xraytun0"
 TUN_ADDR="127.17.1.3"
 TUN_PORT="808"
@@ -744,6 +761,9 @@ interface_has_usable_route() {
 remove_mark_rule() {
     while $ip    rule del fwmark $FWMARK priority $RULE_PRIORITY 2>/dev/null; do :; done
     while $ip -6 rule del fwmark $FWMARK priority $RULE_PRIORITY 2>/dev/null; do :; done
+    # Clean any stale uidrange 9999-9999 rule left by upstream's native service
+    while $ip    rule del uidrange 9999-9999 priority $RULE_PRIORITY 2>/dev/null; do :; done
+    while $ip -6 rule del uidrange 9999-9999 priority $RULE_PRIORITY 2>/dev/null; do :; done
 }
 
 apply_mark_rule() {
@@ -1033,10 +1053,20 @@ trigger_config_file() {
 # Whether the engine may run on <iface>. With the trigger on, the first
 # matching rule decides (action "stop" or no match = not allowed); with the
 # trigger off every network is allowed (manual Start/Stop).
+# Dashboard Start (force_start) overrides passive trigger rules on the active
+# interface until the network changes, Stop is pressed, or trigger rules are re-applied.
+manual_start_active_for() {
+    local iface="$1" saved
+    [ -n "$iface" ] && [ -f "$MANUAL_START_FLAG" ] || return 1
+    saved=$(cat "$MANUAL_START_FLAG" 2>/dev/null || true)
+    [ "$saved" = "$iface" ]
+}
+
 network_mode_allows_interface() {
     local iface="$1" match rest
     [ -n "$iface" ] || return 1
     network_trigger_enabled || return 0
+    manual_start_active_for "$iface" && return 0
     match=$(trigger_match_for_iface "$iface") || return 1
     rest=${match#*|}
     rest=${rest#*|}
@@ -1061,6 +1091,7 @@ resolve_engine_target() {
     active=$(get_active_interface) || return 1
     interface_has_usable_route "$active" || return 1
     network_trigger_enabled || return 0
+    manual_start_active_for "$active" && return 0
     match=$(trigger_match_for_iface "$active") || return 1
     ENGINE_RULE=${match%%|*}
     rest=${match#*|}
@@ -1558,8 +1589,9 @@ monitor_net_interfaces() {
         if [ "$new_act" != "$cur_act" ]; then
             log "network interface changed: ${cur_act:-none} -> ${new_act:-none}"
             cur_act="$new_act"
-            # A new network must prove it can reach the proxy again.
-            rm -f "$TARGET_READY_FILE"
+            # A new network must prove it can reach the proxy again, and hands
+            # control back to the passive trigger if Start overrode the last one.
+            rm -f "$TARGET_READY_FILE" "$MANUAL_START_FLAG"
             ip_hunt_reset
             if [ -n "$new_act" ]; then
                 ula_apply "$new_act"
@@ -1846,7 +1878,7 @@ start_apps_monitor() {
 # Wakeups: was 86400 probes/day if left on. Now 43200/day while actively
 # watched, and zero within LATENCY_HB_TIMEOUT seconds of the UI going away.
 monitor_network_latency() {
-    local url="https://gstatic.com/generate_204"
+    local url="http://gstatic.com/generate_204"
     local time_res now last_hb age
 
     : > "$TIME_RES_FILE"
@@ -1854,8 +1886,11 @@ monitor_network_latency() {
     $ip addr show "$(get_active_interface)" > "$ADDR_INFO_FILE" 2>/dev/null
 
     while [ -f "$TIME_RES_FILE" ]; do
-        last_hb=$(cat "$LATENCY_HB_FILE" 2>/dev/null || echo 0)
         now=$(date +%s)
+        last_hb=$(cat "$LATENCY_HB_FILE" 2>/dev/null)
+        case "$last_hb" in
+            ''|*[!0-9]*) last_hb="$now" ;;
+        esac
         age=$((now - last_hb))
         if [ "$age" -gt "$LATENCY_HB_TIMEOUT" ]; then
             log "latency monitor: no UI heartbeat for ${age}s, stopping"
@@ -1864,17 +1899,20 @@ monitor_network_latency() {
 
         # Nothing listens on the test inbound while Xray is stopped (or the
         # trigger is waiting for its network): don't spawn curl for nothing.
+        # Two requests on one connection: request 1 warms up the tunnel,
+        # request 2 measures the real RTT over the keep-alive connection.
         if is_proc_running "xray"; then
             time_res=$("$BINDIR/curl" --socks5-hostname "${TUN_ADDR}:${TUN_PORT}" \
-                -s -w "%{time_starttransfer}" --max-time 3 -o /dev/null "$url" 2>/dev/null)
+                -s -w "%{http_code} %{time_starttransfer}\n" --max-time 5 -o /dev/null "$url" "$url" 2>/dev/null \
+                | awk 'NR==2 && $1+0>=200 && $1+0<400 { print $2 }')
         else
             time_res=""
         fi
-        printf '%s' "$time_res" > "$TIME_RES_FILE"
+        printf '%s' "$time_res" > "$TIME_RES_FILE.tmp" && mv -f "$TIME_RES_FILE.tmp" "$TIME_RES_FILE"
         sleep "$LATENCY_INTERVAL"
     done
 
-    rm -f "$TIME_RES_FILE" "$LATENCY_HB_FILE"
+    rm -f "$TIME_RES_FILE" "$TIME_RES_FILE.tmp" "$LATENCY_HB_FILE" "$LATENCY_HB_FILE.tmp"
     log "latency monitor exiting"
 }
 
@@ -1896,26 +1934,27 @@ stop_latency_monitor() {
 
 snapshot_network_sysctls() {
     [ -f "$SYSCTL_BACKUP_FILE" ] && return 0
-    : > "$SYSCTL_BACKUP_FILE"
     local path value
-    for path in \
-        /proc/sys/net/ipv4/ip_forward \
-        /proc/sys/net/ipv6/conf/all/forwarding \
-        /proc/sys/net/ipv6/conf/default/forwarding \
-        /proc/sys/net/ipv4/conf/all/rp_filter \
-        /proc/sys/net/ipv4/conf/default/rp_filter; do
-        [ -r "$path" ] || continue
-        value=$(cat "$path" 2>/dev/null) || continue
-        printf '%s %s\n' "$path" "$value" >> "$SYSCTL_BACKUP_FILE"
-    done
-    for path in /proc/sys/net/ipv4/conf/*/rp_filter; do
-        [ -r "$path" ] || continue
-        case "$path" in
-            */lo/rp_filter|*/"$TUN_NAME"/rp_filter) continue ;;
-        esac
-        value=$(cat "$path" 2>/dev/null) || continue
-        printf '%s %s\n' "$path" "$value" >> "$SYSCTL_BACKUP_FILE"
-    done
+    {
+        for path in \
+            /proc/sys/net/ipv4/ip_forward \
+            /proc/sys/net/ipv6/conf/all/forwarding \
+            /proc/sys/net/ipv6/conf/default/forwarding \
+            /proc/sys/net/ipv4/conf/all/rp_filter \
+            /proc/sys/net/ipv4/conf/default/rp_filter; do
+            [ -r "$path" ] || continue
+            read -r value < "$path" 2>/dev/null || continue
+            printf '%s %s\n' "$path" "$value"
+        done
+        for path in /proc/sys/net/ipv4/conf/*/rp_filter; do
+            [ -r "$path" ] || continue
+            case "$path" in
+                */lo/rp_filter|*/"$TUN_NAME"/rp_filter) continue ;;
+            esac
+            read -r value < "$path" 2>/dev/null || continue
+            printf '%s %s\n' "$path" "$value"
+        done
+    } > "$SYSCTL_BACKUP_FILE"
 }
 
 restore_network_sysctls() {
@@ -1972,13 +2011,13 @@ forward() {
 # interface brought up later still inherits it.
 # ---------------------------------------------------------------------------
 loosen_rp_filter() {
-    sysctl -w net.ipv4.conf.all.rp_filter=2
-    sysctl -w net.ipv4.conf.default.rp_filter=2
+    echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null
+    echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null
     for conf in /proc/sys/net/ipv4/conf/*/rp_filter; do
         case "$conf" in
             */lo/rp_filter|*/"$TUN_NAME"/rp_filter) continue ;;
         esac
-        echo 2 > "$conf"
+        echo 2 > "$conf" 2>/dev/null
     done
 }
 
@@ -1994,12 +2033,12 @@ loosen_rp_filter() {
 # ---------------------------------------------------------------------------
 configure_tun_iface() {
     local retry=0
-    local max_retry=20
+    local max_retry=50
     while [ $retry -lt $max_retry ]; do
         if $ip link show "$TUN_NAME" >/dev/null 2>&1; then
             break
         fi
-        sleep 0.5
+        sleep 0.1
         retry=$((retry + 1))
     done
     if [ $retry -eq $max_retry ]; then
@@ -2113,275 +2152,222 @@ apply_routing_rules() {
     loosen_rp_filter
 
     # =========================================================================
-    # IPv4 CONFIGURATION
+    # IPv4 & IPv6 CONFIGURATION (batched via iptables-restore --noflush -w)
     # =========================================================================
+    # Reset cached upstream prefixes so sync_upstream_subnets() repopulates the
+    # freshly created XRAY_UPSTREAM chains right after this function returns.
+    rm -f "$UPSTREAM_PREFIX_V4_FILE" "$UPSTREAM_PREFIX_V6_FILE"
 
-    # Step 2: Routing Rule for marked packets
+    # IPv4 policy routing rules (batched in one ip -batch call)
     install_tun_blackhole
-    $ip rule add fwmark 1 table 100 priority 1010
-
-    # Step 3: Create Mangle chain for local output traffic
-    $iptables -t mangle -N XRAY_MARK
-    # Excluded apps (Exclude Apps tab) are never marked either.
-    $iptables -t mangle -A XRAY_MARK -j XRAY_EXCLUDE_APP
-    $iptables -t mangle -A XRAY_MARK -m mark --mark $FWMARK -j RETURN
-    # bypassIface: let traffic bound for these interfaces skip the proxy
-    # entirely, ahead of the networkMode logic below.
-    for bypass_if in $bypass_iface_list; do
-        $iptables -t mangle -A XRAY_MARK -o "$bypass_if" -j RETURN
-    done
-    # DNS capture: every local UDP/TCP 53 packet is marked and sent into the
-    # tun, even when the resolver is a LAN/private address, the uid is in
-    # XRAY_UID_EXCLUDE_LIST, or networkMode would otherwise skip it. Placed
-    # after the fwmark RETURN (xray's own lookups must not loop) and after
-    # bypassIface. Loopback resolvers stay local (xray's own DNS inbound).
-    for proto in udp tcp; do
-        $iptables -t mangle -A XRAY_MARK -p $proto --dport 53 ! -d "$LAN_ALWAYS_SKIP_V4" -j MARK --set-xmark 1
-        $iptables -t mangle -A XRAY_MARK -p $proto --dport 53 ! -d "$LAN_ALWAYS_SKIP_V4" -j RETURN
-    done
-    for cidr in $LAN_SKIP_V4; do
-        $iptables -t mangle -A XRAY_MARK -d "$cidr" -j RETURN
-    done
-    $iptables -t mangle -N XRAY_UPSTREAM 2>/dev/null
-    $iptables -t mangle -A XRAY_MARK -j XRAY_UPSTREAM
-
-    # Exclude UIDs from the proxy entirely, regardless of networkMode below.
-    for uid in $XRAY_UID_EXCLUDE_LIST; do
-        $iptables -t mangle -A XRAY_MARK -m owner --uid-owner "$uid" -j RETURN
-    done
-
-    # networkMode bypass (see query_settings networkMode):
-    #   0 = default, everything goes through XRAY_MARK
-    #   1 = WiFi/Ethernet Only -> bypass mobile data interfaces
-    #   2 = Mobile data Only   -> bypass everything except mobile data interfaces
-    if [ "$network_mode" = "1" ]; then
-        $iptables -t mangle -A XRAY_MARK -o rmnet+ -j RETURN
-        $iptables -t mangle -A XRAY_MARK -o ccmni+ -j RETURN
-        $iptables -t mangle -A XRAY_MARK -o pdp+ -j RETURN
-        $iptables -t mangle -A XRAY_MARK -o wwan+ -j RETURN
-
-        for uid in $XRAY_UID_LIST; do
-            $iptables -t mangle -A XRAY_MARK -m owner --uid-owner "$uid" -j MARK --set-xmark 1
+    {
+        echo "rule add fwmark 1 table 100 priority 1010"
+        echo "rule add iif lo goto 6000 pref 5000"
+        echo "rule add iif $TUN_NAME lookup main suppress_prefixlength 0 pref 5010"
+        echo "rule add iif $TUN_NAME goto 6000 pref 5020"
+        for cidr in $LAN_SKIP_V4; do
+            echo "rule add to $cidr lookup main pref 5025"
         done
-    elif [ "$network_mode" = "2" ]; then
-        # Only mark traffic that is BOTH on a mobile interface AND in the
-        # allowed uid range; anything else falls through to the final
-        # RETURN below and bypasses the proxy untouched.
-        for mobile_if in rmnet+ ccmni+ pdp+ wwan+; do
-            for uid in $XRAY_UID_LIST; do 
-                $iptables -t mangle -A XRAY_MARK -o "$mobile_if" -m owner --uid-owner "$uid" -j MARK --set-xmark 1
+        if [ "$allow_tether" = true ]; then
+            for cidr in $LAN_BYPASS_V4; do
+                echo "rule add from $cidr lookup 100 pref 5030"
             done
-        done
-        $iptables -t mangle -A XRAY_MARK -j RETURN
-    else
-        for uid in $XRAY_UID_LIST; do 
-            $iptables -t mangle -A XRAY_MARK -m owner --uid-owner "$uid" -j MARK --set-xmark 1
-        done
-    fi
-    $iptables -t mangle -A OUTPUT -j XRAY_MARK
+        fi
+        echo "rule add nop pref 6000"
+    } | $ip -batch - 2>/dev/null
 
-    # Step 4: IPv4 + IPv6 Hotspot / Tethering Support
-    # Filter FORWARD rules (both address families, see forward() above)
-    forward -I
-
-    # PREROUTING Mangle rules for incoming hotspot traffic
-    $iptables -t mangle -N HOTSPOT_PREROUTING
-    for cidr in $LAN_SKIP_V4; do
-        $iptables -t mangle -A HOTSPOT_PREROUTING -d "$cidr" -j RETURN
-    done
-
-    # allowTether (see query_settings allowTether, default true):
-    #   true  = tethered/hotspot clients are marked and routed through the proxy
-    #   false = tethered/hotspot clients bypass the proxy entirely and use the
-    #           device's normal/direct route (chain still exists but only RETURNs)
-    if [ "$allow_tether" = true ]; then
-        # Force DNS redirection for tethered clients to Cloudflare DNS
-        for cidr in $LAN_BYPASS_V4; do
-            $iptables -t nat -I PREROUTING ! -i $TUN_NAME -d "$cidr" -p udp --dport 53 -j DNAT --to 1.1.1.1
-            $iptables -t nat -I PREROUTING ! -i $TUN_NAME -d "$cidr" -p tcp --dport 53 -j DNAT --to 1.1.1.1
-        done
-
-        $iptables -t mangle -A HOTSPOT_PREROUTING ! -i $TUN_NAME -p tcp -j MARK --set-xmark 1
-        $iptables -t mangle -A HOTSPOT_PREROUTING ! -i $TUN_NAME -p udp -j MARK --set-xmark 1
-        # ICMP from tethered/hotspot clients: mark it too so it's routed into
-        # table 100 (xraytun0) the same way tcp/udp already are, instead of
-        # being left unmarked (and previously DNAT'd to loopback below).
-        $iptables -t mangle -A HOTSPOT_PREROUTING ! -i $TUN_NAME -p icmp -j MARK --set-xmark 1
-    fi
-    $iptables -t mangle -I PREROUTING 1 -j HOTSPOT_PREROUTING
-
-    # IP Routing rules for tethering private subnets
-    $ip rule add iif lo goto 6000 pref 5000
-    $ip rule add iif $TUN_NAME lookup main suppress_prefixlength 0 pref 5010
-    $ip rule add iif $TUN_NAME goto 6000 pref 5020
-    # Bypass LAN (IPv4). All rules share one pref each so clear_routing_rules
-    # can wipe the whole set with a loop-delete, the same idiom remove_mark_rule
-    # already uses for the fwmark rule.
-    for cidr in $LAN_SKIP_V4; do
-        $ip rule add to "$cidr" lookup main pref 5025
-    done
-    if [ "$allow_tether" = true ]; then
-        # Redirect Hotspot to table 100 (proxy)
-        for cidr in $LAN_BYPASS_V4; do
-            $ip rule add from "$cidr" lookup 100 pref 5030
-        done
-    fi
-    $ip rule add nop pref 6000
-
-    # Clamp TCP MSS to prevent fragmentation issues over VPN/TUN
-    $iptables -t mangle -I FORWARD -o $TUN_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1350
-
-    # Hide proxy port from non-system apps
-    $iptables -I OUTPUT -p tcp --dport $TUN_PORT -d $TUN_ADDR -m owner --uid-owner 9999-2147483647 -j REJECT --reject-with tcp-reset
-
-    # Same for the plaintext-VLESS tunnel pool: an app that connects to
-    # 127.18.x.x:80 would reach the raw VLESS server (fingerprint it, or
-    # detect that a proxy is running). Xray runs as root (uid 0), so its own
-    # vless-out -> tunnel hop is unaffected. Always installed: it is a no-op
-    # when no tunnel listens, and keeps the rule set independent of the node.
-    $iptables -I OUTPUT -p tcp --dport $PLAIN_POOL_PORT -d $PLAIN_POOL_NET -m owner --uid-owner 9999-2147483647 -j REJECT --reject-with tcp-reset
-
-
-
-    # =========================================================================
-    # IPv6 CONFIGURATION
-    # =========================================================================
-
-    if [ "$ipv6_enabled" = true ]; then
-        # IPv6 address + default route on $TUN_NAME already done by
-        # configure_tun_iface() above.
-
-        # Step 2: Routing Rule for marked IPv6 packets
-        install_tun_blackhole
-        $ip -6 rule add fwmark 1 table 100 priority 1010
-
-        # Step 3: Create Mangle chain for local IPv6 output traffic
-        $ip6tables -t mangle -N XRAY_MARK
-        $ip6tables -t mangle -A XRAY_MARK -j XRAY_EXCLUDE_APP
-        $ip6tables -t mangle -A XRAY_MARK -m mark --mark $FWMARK -j RETURN
-        # bypassIface: mirrors the IPv4 XRAY_MARK rule above.
+    # IPv4 iptables (single atomic commit via iptables-restore --noflush -w)
+    {
+        echo "*mangle"
+        echo ":XRAY_MARK - [0:0]"
+        echo ":XRAY_UPSTREAM - [0:0]"
+        echo ":HOTSPOT_PREROUTING - [0:0]"
+        echo "-A XRAY_MARK -j XRAY_EXCLUDE_APP"
+        echo "-A XRAY_MARK -m owner --gid-owner $XRAY_GID ! -d 127.0.0.0/8 -j MARK --set-xmark $FWMARK"
+        echo "-A XRAY_MARK -m owner --gid-owner $XRAY_GID -j RETURN"
+        echo "-A XRAY_MARK -m mark --mark $FWMARK -j RETURN"
         for bypass_if in $bypass_iface_list; do
-            $ip6tables -t mangle -A XRAY_MARK -o "$bypass_if" -j RETURN
+            echo "-A XRAY_MARK -o $bypass_if -j RETURN"
         done
-        # DNS capture (mirrors IPv4): all UDP/TCP 53 goes into the tun.
         for proto in udp tcp; do
-            $ip6tables -t mangle -A XRAY_MARK -p $proto --dport 53 ! -d "$LAN_ALWAYS_SKIP_V6" -j MARK --set-xmark 1
-            $ip6tables -t mangle -A XRAY_MARK -p $proto --dport 53 ! -d "$LAN_ALWAYS_SKIP_V6" -j RETURN
+            echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j MARK --set-xmark 1"
+            echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V4 -j RETURN"
         done
-        for cidr in $LAN_SKIP_V6; do
-            $ip6tables -t mangle -A XRAY_MARK -d "$cidr" -j RETURN
+        for cidr in $LAN_SKIP_V4; do
+            echo "-A XRAY_MARK -d $cidr -j RETURN"
         done
-        $ip6tables -t mangle -N XRAY_UPSTREAM 2>/dev/null
-        $ip6tables -t mangle -A XRAY_MARK -j XRAY_UPSTREAM
-
-        # Exclude UIDs from the proxy entirely, regardless of networkMode below.
+        echo "-A XRAY_MARK -j XRAY_UPSTREAM"
         for uid in $XRAY_UID_EXCLUDE_LIST; do
-            $ip6tables -t mangle -A XRAY_MARK -m owner --uid-owner "$uid" -j RETURN
+            echo "-A XRAY_MARK -m owner --uid-owner $uid -j RETURN"
         done
-
-        # networkMode bypass (mirrors IPv4 XRAY_MARK, see above)
         if [ "$network_mode" = "1" ]; then
-            $ip6tables -t mangle -A XRAY_MARK -o rmnet+ -j RETURN
-            $ip6tables -t mangle -A XRAY_MARK -o ccmni+ -j RETURN
-            $ip6tables -t mangle -A XRAY_MARK -o pdp+ -j RETURN
-            $ip6tables -t mangle -A XRAY_MARK -o wwan+ -j RETURN
-
+            echo "-A XRAY_MARK -o rmnet+ -j RETURN"
+            echo "-A XRAY_MARK -o ccmni+ -j RETURN"
+            echo "-A XRAY_MARK -o pdp+ -j RETURN"
+            echo "-A XRAY_MARK -o wwan+ -j RETURN"
             for uid in $XRAY_UID_LIST; do
-                $ip6tables -t mangle -A XRAY_MARK -m owner --uid-owner "$uid" -j MARK --set-xmark 1
+                echo "-A XRAY_MARK -m owner --uid-owner $uid -j MARK --set-xmark 1"
             done
         elif [ "$network_mode" = "2" ]; then
             for mobile_if in rmnet+ ccmni+ pdp+ wwan+; do
                 for uid in $XRAY_UID_LIST; do
-                    $ip6tables -t mangle -A XRAY_MARK -o "$mobile_if" -m owner --uid-owner "$uid" -j MARK --set-xmark 1
+                    echo "-A XRAY_MARK -o $mobile_if -m owner --uid-owner $uid -j MARK --set-xmark 1"
                 done
             done
-            $ip6tables -t mangle -A XRAY_MARK -j RETURN
+            echo "-A XRAY_MARK -j RETURN"
         else
             for uid in $XRAY_UID_LIST; do
-                $ip6tables -t mangle -A XRAY_MARK -m owner --uid-owner "$uid" -j MARK --set-xmark 1
+                echo "-A XRAY_MARK -m owner --uid-owner $uid -j MARK --set-xmark 1"
             done
         fi
-        $ip6tables -t mangle -A OUTPUT -j XRAY_MARK
-
-        # Step 4: IPv6 Hotspot / Tethering Support
-
-        # PREROUTING Mangle rules for incoming IPv6 hotspot traffic
-        $ip6tables -t mangle -N HOTSPOT_PREROUTING
-        # $ip6tables -t mangle -A HOTSPOT_PREROUTING -p udp --dport 53 -j DROP
-        # $ip6tables -t mangle -A HOTSPOT_PREROUTING -p tcp --dport 53 -j DROP
-        for cidr in $LAN_SKIP_V6; do
-            $ip6tables -t mangle -A HOTSPOT_PREROUTING ! -i $TUN_NAME -d "$cidr" -j RETURN
+        echo "-A OUTPUT -j XRAY_MARK"
+        for cidr in $LAN_SKIP_V4; do
+            echo "-A HOTSPOT_PREROUTING -d $cidr -j RETURN"
         done
-        # allowTether (see query_settings allowTether, default true): only mark
-        # tethered/hotspot IPv6 traffic for the proxy when tethering is allowed
-        # to use it; otherwise let it RETURN and use the normal direct route.
         if [ "$allow_tether" = true ]; then
-            $ip6tables -t mangle -A HOTSPOT_PREROUTING ! -i $TUN_NAME -j MARK --set-xmark 1
+            echo "-A HOTSPOT_PREROUTING ! -i $TUN_NAME -p tcp -j MARK --set-xmark 1"
+            echo "-A HOTSPOT_PREROUTING ! -i $TUN_NAME -p udp -j MARK --set-xmark 1"
+            echo "-A HOTSPOT_PREROUTING ! -i $TUN_NAME -p icmp -j MARK --set-xmark 1"
         fi
-        $ip6tables -t mangle -I PREROUTING 1 -j HOTSPOT_PREROUTING
+        echo "-I PREROUTING 1 -j HOTSPOT_PREROUTING"
+        echo "-I FORWARD 1 -o $TUN_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1350"
+        echo "COMMIT"
 
-        # Bypass LAN (IPv6) via policy routing — mirrors the IPv4 rules above.
-        # The previous version had no equivalent here at all, so IPv6 LAN
-        # traffic depended entirely on the mangle RETURNs, with no fwmark-level
-        # policy-routing bypass; this closes that gap.
-        for cidr in $LAN_SKIP_V6; do
-            $ip -6 rule add to "$cidr" lookup main pref 5025
-        done
         if [ "$allow_tether" = true ]; then
-            for cidr in $LAN_BYPASS_V6; do
-                $ip -6 rule add from "$cidr" lookup 100 pref 5030
+            echo "*nat"
+            for cidr in $LAN_BYPASS_V4; do
+                echo "-I PREROUTING 1 ! -i $TUN_NAME -d $cidr -p udp --dport 53 -j DNAT --to-destination 1.1.1.1"
+                echo "-I PREROUTING 1 ! -i $TUN_NAME -d $cidr -p tcp --dport 53 -j DNAT --to-destination 1.1.1.1"
             done
+            echo "COMMIT"
         fi
 
-        # Step 5: Hotspot Forwarding (Clamp IPv6 TCP MSS)
-        $ip6tables -t mangle -N HOTSPOT_FORWARD
-        $ip6tables -t mangle -A HOTSPOT_FORWARD -o $TUN_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1330
-        $ip6tables -t mangle -I FORWARD 1 -j HOTSPOT_FORWARD
+        echo "*filter"
+        echo "-I FORWARD 1 -i $TUN_NAME -j ACCEPT"
+        echo "-I FORWARD 1 -o $TUN_NAME -j ACCEPT"
+        echo "-I OUTPUT 1 -p tcp --dport $TUN_PORT -d $TUN_ADDR -m owner --uid-owner 9999-2147483647 -j REJECT --reject-with tcp-reset"
+        echo "-I OUTPUT 1 -p tcp --dport $PLAIN_POOL_PORT -d $PLAIN_POOL_NET -m owner --uid-owner 9999-2147483647 -j REJECT --reject-with tcp-reset"
+        echo "COMMIT"
+    } | "$iptables_restore" --noflush -w
+
+    # =========================================================================
+    # IPv6 CONFIGURATION
+    # =========================================================================
+    if [ "$ipv6_enabled" = true ]; then
+        install_tun_blackhole
+        {
+            echo "rule add fwmark 1 table 100 priority 1010"
+            for cidr in $LAN_SKIP_V6; do
+                echo "rule add to $cidr lookup main pref 5025"
+            done
+            if [ "$allow_tether" = true ]; then
+                for cidr in $LAN_BYPASS_V6; do
+                    echo "rule add from $cidr lookup 100 pref 5030"
+                done
+            fi
+        } | $ip -6 -batch - 2>/dev/null
+        {
+            echo "*mangle"
+            echo ":XRAY_MARK - [0:0]"
+            echo ":XRAY_UPSTREAM - [0:0]"
+            echo ":HOTSPOT_PREROUTING - [0:0]"
+            echo ":HOTSPOT_FORWARD - [0:0]"
+            echo "-A XRAY_MARK -j XRAY_EXCLUDE_APP"
+            echo "-A XRAY_MARK -m owner --gid-owner $XRAY_GID ! -d ::1/128 -j MARK --set-xmark $FWMARK"
+            echo "-A XRAY_MARK -m owner --gid-owner $XRAY_GID -j RETURN"
+            echo "-A XRAY_MARK -m mark --mark $FWMARK -j RETURN"
+            for bypass_if in $bypass_iface_list; do
+                echo "-A XRAY_MARK -o $bypass_if -j RETURN"
+            done
+            for proto in udp tcp; do
+                echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V6 -j MARK --set-xmark 1"
+                echo "-A XRAY_MARK -p $proto --dport 53 ! -d $LAN_ALWAYS_SKIP_V6 -j RETURN"
+            done
+            for cidr in $LAN_SKIP_V6; do
+                echo "-A XRAY_MARK -d $cidr -j RETURN"
+            done
+            echo "-A XRAY_MARK -j XRAY_UPSTREAM"
+            for uid in $XRAY_UID_EXCLUDE_LIST; do
+                echo "-A XRAY_MARK -m owner --uid-owner $uid -j RETURN"
+            done
+            if [ "$network_mode" = "1" ]; then
+                echo "-A XRAY_MARK -o rmnet+ -j RETURN"
+                echo "-A XRAY_MARK -o ccmni+ -j RETURN"
+                echo "-A XRAY_MARK -o pdp+ -j RETURN"
+                echo "-A XRAY_MARK -o wwan+ -j RETURN"
+                for uid in $XRAY_UID_LIST; do
+                    echo "-A XRAY_MARK -m owner --uid-owner $uid -j MARK --set-xmark 1"
+                done
+            elif [ "$network_mode" = "2" ]; then
+                for mobile_if in rmnet+ ccmni+ pdp+ wwan+; do
+                    for uid in $XRAY_UID_LIST; do
+                        echo "-A XRAY_MARK -o $mobile_if -m owner --uid-owner $uid -j MARK --set-xmark 1"
+                    done
+                done
+                echo "-A XRAY_MARK -j RETURN"
+            else
+                for uid in $XRAY_UID_LIST; do
+                    echo "-A XRAY_MARK -m owner --uid-owner $uid -j MARK --set-xmark 1"
+                done
+            fi
+            echo "-A OUTPUT -j XRAY_MARK"
+            for cidr in $LAN_SKIP_V6; do
+                echo "-A HOTSPOT_PREROUTING ! -i $TUN_NAME -d $cidr -j RETURN"
+            done
+            if [ "$allow_tether" = true ]; then
+                echo "-A HOTSPOT_PREROUTING ! -i $TUN_NAME -j MARK --set-xmark 1"
+            fi
+            echo "-I PREROUTING 1 -j HOTSPOT_PREROUTING"
+            echo "-A HOTSPOT_FORWARD -o $TUN_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1330"
+            echo "-I FORWARD 1 -j HOTSPOT_FORWARD"
+            echo "COMMIT"
+            echo "*filter"
+            echo "-I FORWARD 1 -i $TUN_NAME -j ACCEPT"
+            echo "-I FORWARD 1 -o $TUN_NAME -j ACCEPT"
+            echo "COMMIT"
+        } | "$ip6tables_restore" --noflush -w
     else
-        # Step 1: Disable IPv6 at system level and block via routing rule
-        # (If in mode 1 or 2, we let non-managed interfaces handle IPv6 normally)
         if [ "$network_mode" != "1" ] && [ "$network_mode" != "2" ]; then
             $ip -6 rule add fwmark 1 unreachable priority 1010
         fi
-
-        # Step 2: Create Mangle chain for local IPv6 output traffic (Drop all IPv6)
-        $ip6tables -t mangle -N XRAY_MARK
-        $ip6tables -t mangle -A XRAY_MARK -j XRAY_EXCLUDE_APP
-        # Allow core proxy socket bypass if fwmark is already present
-        $ip6tables -t mangle -A XRAY_MARK -m mark --mark $FWMARK -j RETURN
-        # Exclude UIDs (e.g. uid 1001 radio) so IPv6-only IMS/VoLTE/SMS bearers keep working.
-        for uid in $XRAY_UID_EXCLUDE_LIST; do
-            $ip6tables -t mangle -A XRAY_MARK -m owner --uid-owner "$uid" -j RETURN
-        done
-        if [ "$network_mode" = "1" ]; then
-            $ip6tables -t mangle -A XRAY_MARK -o rmnet+ -j RETURN
-            $ip6tables -t mangle -A XRAY_MARK -o ccmni+ -j RETURN
-            $ip6tables -t mangle -A XRAY_MARK -o pdp+ -j RETURN
-            $ip6tables -t mangle -A XRAY_MARK -o wwan+ -j RETURN
-            # Drop all outgoing IPv6 traffic from local applications
-            $ip6tables -t mangle -A XRAY_MARK -j DROP
-        elif [ "$network_mode" = "2" ]; then
-            $ip6tables -t mangle -A XRAY_MARK -o rmnet+ -j DROP
-            $ip6tables -t mangle -A XRAY_MARK -o ccmni+ -j DROP
-            $ip6tables -t mangle -A XRAY_MARK -o pdp+ -j DROP
-            $ip6tables -t mangle -A XRAY_MARK -o wwan+ -j DROP
-            $ip6tables -t mangle -A XRAY_MARK -j RETURN
-        else
-            # Drop all outgoing IPv6 traffic from local applications
-            $ip6tables -t mangle -A XRAY_MARK -j DROP
-        fi
-        $ip6tables -t mangle -A OUTPUT -j XRAY_MARK
-
-        # Step 3: Create Mangle chain for IPv6 Hotspot/Tethering traffic (Drop all IPv6)
-        $ip6tables -t mangle -N HOTSPOT_PREROUTING
-        # Drop all incoming IPv6 traffic from connected hotspot clients
-        $ip6tables -t mangle -A HOTSPOT_PREROUTING -j DROP
-        $ip6tables -t mangle -I PREROUTING 1 -j HOTSPOT_PREROUTING
-
-        # Step 4: Reject all forwarded IPv6 traffic for Hotspot clients
-        $ip6tables -t filter -N HOTSPOT_FORWARD
-        $ip6tables -t filter -A HOTSPOT_FORWARD -j REJECT --reject-with icmp6-no-route
-        $ip6tables -t filter -I FORWARD 1 -j HOTSPOT_FORWARD
+        {
+            echo "*mangle"
+            echo ":XRAY_MARK - [0:0]"
+            echo ":HOTSPOT_PREROUTING - [0:0]"
+            echo "-A XRAY_MARK -j XRAY_EXCLUDE_APP"
+            echo "-A XRAY_MARK -m owner --gid-owner $XRAY_GID ! -d ::1/128 -j MARK --set-xmark $FWMARK"
+            echo "-A XRAY_MARK -m owner --gid-owner $XRAY_GID -j RETURN"
+            echo "-A XRAY_MARK -m mark --mark $FWMARK -j RETURN"
+            for uid in $XRAY_UID_EXCLUDE_LIST; do
+                echo "-A XRAY_MARK -m owner --uid-owner $uid -j RETURN"
+            done
+            if [ "$network_mode" = "1" ]; then
+                echo "-A XRAY_MARK -o rmnet+ -j RETURN"
+                echo "-A XRAY_MARK -o ccmni+ -j RETURN"
+                echo "-A XRAY_MARK -o pdp+ -j RETURN"
+                echo "-A XRAY_MARK -o wwan+ -j RETURN"
+                echo "-A XRAY_MARK -j DROP"
+            elif [ "$network_mode" = "2" ]; then
+                echo "-A XRAY_MARK -o rmnet+ -j DROP"
+                echo "-A XRAY_MARK -o ccmni+ -j DROP"
+                echo "-A XRAY_MARK -o pdp+ -j DROP"
+                echo "-A XRAY_MARK -o wwan+ -j DROP"
+                echo "-A XRAY_MARK -j RETURN"
+            else
+                echo "-A XRAY_MARK -j DROP"
+            fi
+            echo "-A OUTPUT -j XRAY_MARK"
+            echo "-A HOTSPOT_PREROUTING -j DROP"
+            echo "-I PREROUTING 1 -j HOTSPOT_PREROUTING"
+            echo "COMMIT"
+            echo "*filter"
+            echo "-I FORWARD 1 -i $TUN_NAME -j ACCEPT"
+            echo "-I FORWARD 1 -o $TUN_NAME -j ACCEPT"
+            echo ":HOTSPOT_FORWARD - [0:0]"
+            echo "-A HOTSPOT_FORWARD -j REJECT --reject-with icmp6-no-route"
+            echo "-I FORWARD 1 -j HOTSPOT_FORWARD"
+            echo "COMMIT"
+        } | "$ip6tables_restore" --noflush -w
     fi
 }
 
@@ -2430,82 +2416,79 @@ clear_routing_rules() {
     # after stop/suspend can hijack netd's mobile-data setup on the next bring-up.
     remove_mark_rule
 
-    # =========================================================================
-    # CLEAR IPv4 RULES
-    # =========================================================================
+    # Batch-delete all our IPv4 iptables rules via iptables-restore --noflush -w
+    # (only emitting deletes for rules/chains that actually exist so the commit
+    # never aborts partway through and finishes in <100ms instead of 5s).
+    {
+        /system/bin/iptables-save -t mangle 2>/dev/null | awk '
+            BEGIN { print "*mangle" }
+            /^-A (OUTPUT|PREROUTING|FORWARD) / && (/ -j (XRAY_MARK|HOTSPOT_PREROUTING|HOTSPOT_FORWARD)$/ || / -o xraytun0 .*TCPMSS/) {
+                sub(/^-A /, "-D "); print
+            }
+            /^:(XRAY_MARK|XRAY_UPSTREAM|HOTSPOT_PREROUTING|HOTSPOT_FORWARD) / {
+                c = substr($1, 2); chains[c] = 1
+            }
+            END {
+                for (c in chains) { print "-F " c }
+                for (c in chains) { print "-X " c }
+                print "COMMIT"
+            }
+        '
+        /system/bin/iptables-save -t nat 2>/dev/null | awk '
+            BEGIN { print "*nat" }
+            /^-A PREROUTING / && /! -i xraytun0 / && /--dport 53 / && /--to-destination 1\.1\.1\.1/ {
+                sub(/^-A /, "-D "); print
+            }
+            END { print "COMMIT" }
+        '
+        /system/bin/iptables-save -t filter 2>/dev/null | awk '
+            BEGIN { print "*filter" }
+            /^-A FORWARD / && (/ -i xraytun0 / || / -o xraytun0 /) && / -j ACCEPT$/ {
+                sub(/^-A /, "-D "); print
+            }
+            /^-A OUTPUT / && (/ -d 127\.17\.1\.3\/32 / || / -d 127\.18\.0\.0\/16 /) && /--reject-with tcp-reset/ {
+                sub(/^-A /, "-D "); print
+            }
+            END { print "COMMIT" }
+        '
+    } | "$iptables_restore" --noflush -w 2>/dev/null || true
 
-    # Delete local mangle output rules
-    $iptables -t mangle -D OUTPUT -j XRAY_MARK
-    $iptables -t mangle -F XRAY_MARK
-    $iptables -t mangle -X XRAY_MARK
-    $iptables -t mangle -F XRAY_UPSTREAM 2>/dev/null
-    $iptables -t mangle -X XRAY_UPSTREAM 2>/dev/null
-    $ip rule del fwmark 1 table 100 priority 1010
-    $iptables -D OUTPUT -p tcp --dport $TUN_PORT -d $TUN_ADDR -m owner --uid-owner 9999-2147483647 -j REJECT --reject-with tcp-reset
-    $iptables -D OUTPUT -p tcp --dport $PLAIN_POOL_PORT -d $PLAIN_POOL_NET -m owner --uid-owner 9999-2147483647 -j REJECT --reject-with tcp-reset
+    {
+        /system/bin/ip6tables-save -t mangle 2>/dev/null | awk '
+            BEGIN { print "*mangle" }
+            /^-A (OUTPUT|PREROUTING|FORWARD) / && / -j (XRAY_MARK|HOTSPOT_PREROUTING|HOTSPOT_FORWARD)$/ {
+                sub(/^-A /, "-D "); print
+            }
+            /^:(XRAY_MARK|XRAY_UPSTREAM|HOTSPOT_PREROUTING|HOTSPOT_FORWARD) / {
+                c = substr($1, 2); chains[c] = 1
+            }
+            END {
+                for (c in chains) { print "-F " c }
+                for (c in chains) { print "-X " c }
+                print "COMMIT"
+            }
+        '
+        /system/bin/ip6tables-save -t filter 2>/dev/null | awk '
+            BEGIN { print "*filter" }
+            /^-A FORWARD / && (/ -i xraytun0 / || / -o xraytun0 / || / -j HOTSPOT_FORWARD$/) {
+                sub(/^-A /, "-D "); print
+            }
+            /^:HOTSPOT_FORWARD / { has_hf = 1 }
+            END {
+                if (has_hf) { print "-F HOTSPOT_FORWARD"; print "-X HOTSPOT_FORWARD" }
+                print "COMMIT"
+            }
+        '
+    } | "$ip6tables_restore" --noflush -w 2>/dev/null || true
 
-
-    # Delete hotspot rules & ip rules
-    $ip rule del pref 5000
-    $ip rule del pref 5010
-    $ip rule del pref 5020
-    # pref 5025/5030 now hold one rule per LAN_BYPASS_V4 entry (see
-    # apply_routing_rules), so a single "del" only removes one of them —
-    # loop-delete the same way remove_mark_rule() does for the fwmark rule.
-    while $ip rule del pref 5025 2>/dev/null; do :; done
-    while $ip rule del pref 5026 2>/dev/null; do :; done
-    while $ip rule del pref 5030 2>/dev/null; do :; done
-    while $ip rule del pref 5031 2>/dev/null; do :; done
-    $ip rule del pref 6000
-
-    # Remove FORWARD ACCEPT rules for both address families (see forward() above)
-    forward -D
-
-    for cidr in $LAN_BYPASS_V4; do
-        $iptables -D PREROUTING -t nat ! -i $TUN_NAME -d "$cidr" -p udp --dport 53 -j DNAT --to 1.1.1.1
-        $iptables -D PREROUTING -t nat ! -i $TUN_NAME -d "$cidr" -p tcp --dport 53 -j DNAT --to 1.1.1.1
-    done
-
-    $iptables -t mangle -D PREROUTING -j HOTSPOT_PREROUTING
-    $iptables -t mangle -F HOTSPOT_PREROUTING
-    $iptables -t mangle -X HOTSPOT_PREROUTING
-
-    $iptables -t mangle -D FORWARD -o $TUN_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1350
-
-
-    # =========================================================================
-    # CLEAR IPv6 RULES
-    # =========================================================================
-
-    # Delete local mangle output rules
-    $ip6tables -t mangle -D OUTPUT -j XRAY_MARK
-    $ip6tables -t mangle -F XRAY_MARK
-    $ip6tables -t mangle -X XRAY_MARK
-    $ip6tables -t mangle -F XRAY_UPSTREAM 2>/dev/null
-    $ip6tables -t mangle -X XRAY_UPSTREAM 2>/dev/null
-    $ip -6 rule del priority 1010
-    # LAN bypass rules added in apply_routing_rules (only present when IPv6
-    # was enabled that run, but harmless no-ops otherwise since these fail
-    # silently when there's nothing to delete).
-    while $ip -6 rule del pref 5025 2>/dev/null; do :; done
-    while $ip -6 rule del pref 5026 2>/dev/null; do :; done
-    while $ip -6 rule del pref 5030 2>/dev/null; do :; done
-    while $ip -6 rule del pref 5031 2>/dev/null; do :; done
+    # Batch-delete our policy routing rules (1 fork per family instead of 40+)
+    $ip rule show 2>/dev/null | awk -F: '
+        $1 ~ /^(1010|5000|5010|5020|5025|5026|5030|5031|6000)$/ { print "rule del pref " $1 }
+    ' | $ip -batch - 2>/dev/null
+    $ip -6 rule show 2>/dev/null | awk -F: '
+        $1 ~ /^(1010|5025|5026|5030|5031)$/ { print "rule del pref " $1 }
+    ' | $ip -6 -batch - 2>/dev/null
     rm -f "$UPSTREAM_PREFIX_V4_FILE" "$UPSTREAM_PREFIX_V6_FILE"
-
-    # Delete hotspot rules
-
-    $ip6tables -t mangle -D PREROUTING -j HOTSPOT_PREROUTING
-    $ip6tables -t mangle -F HOTSPOT_PREROUTING
-    $ip6tables -t mangle -X HOTSPOT_PREROUTING
-
-    $ip6tables -t mangle -D FORWARD -j HOTSPOT_FORWARD
-    $ip6tables -t mangle -F HOTSPOT_FORWARD
-    $ip6tables -t mangle -X HOTSPOT_FORWARD
-
-    $ip6tables -t filter -D FORWARD -j HOTSPOT_FORWARD
-    $ip6tables -t filter -F HOTSPOT_FORWARD
-    $ip6tables -t filter -X HOTSPOT_FORWARD
 
     # Drop the IPv6 ULA decoy address along with the rest of the rules.
     ula_remove
@@ -2529,11 +2512,16 @@ clear_routing_rules() {
 # xray's tun-in inbound reads that fd directly; the interface is
 # non-persistent so it lives and dies with this process.
 launch_xray() {
+    local bb
     # Keep FakeDNS domain<->IP maps across Xray restarts (lives in tmpfs $RUN_DIR,
     # so it clears automatically on reboot).
     touch "$FAKEDNS_MAPS_FILE" 2>/dev/null && chmod 600 "$FAKEDNS_MAPS_FILE" 2>/dev/null
-    MV_FAKEDNS_MAPS_FD=9 "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$ENGINE_CFG" \
-        </dev/null >"$XRAY_LOG" 2>&1 9<>"$FAKEDNS_MAPS_FILE" &
+    bb=$(find_busybox)
+    if [ -n "$bb" ] && "$bb" setuidgid "0:$XRAY_GID" true 2>/dev/null; then
+        MV_FAKEDNS_MAPS_FD=8 "$bb" setuidgid "0:$XRAY_GID"             "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$ENGINE_CFG"             </dev/null >"$XRAY_LOG" 2>&1 8<>"$FAKEDNS_MAPS_FILE" &
+    else
+        MV_FAKEDNS_MAPS_FD=8 "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$ENGINE_CFG"             </dev/null >"$XRAY_LOG" 2>&1 8<>"$FAKEDNS_MAPS_FILE" &
+    fi
     XRAY_PID=$!
     echo "$XRAY_PID" > "$PIDFILE"
     engine_target_string > "$ENGINE_TARGET_FILE"
@@ -2551,6 +2539,7 @@ pause_engine() {
 }
 
 start_xray() {
+    local skip_probe="${1:-false}"
     if ! resolve_engine_target; then
         if is_proc_running "xray"; then
             log "active network is outside the trigger rules; pausing"
@@ -2578,7 +2567,7 @@ start_xray() {
 
     # Keep the user's intent across a Wi-Fi/mobile handover, but only launch
     # once the selected network can reach the proxy (see proxy_target_ready).
-    if ! proxy_target_ready "$ENGINE_CFG"; then
+    if [ "$skip_probe" != true ] && ! proxy_target_ready "$ENGINE_CFG"; then
         touch "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
         remove_mark_rule
         return 0
@@ -2786,7 +2775,7 @@ record_trigger_decision() {
 }
 
 do_job() {
-    local content="$1" desired
+    local content="$1" desired active_now
     case "$content" in
         wait|latency_heartbeat|start_monitor_latency|stop_monitor_latency) ;;
         *) invalidate_connectivity_cache ;;
@@ -2816,7 +2805,11 @@ do_job() {
                 if [ "$desired" != none ]; then
                     touch "$ENABLED_FLAG"
                     if ! is_proc_running "xray"; then
-                        log "trigger rule ${ENGINE_RULE:-?} matches the active network; starting engine"
+                        if [ -n "$ENGINE_RULE" ]; then
+                            log "trigger rule $ENGINE_RULE matches the active network; starting engine"
+                        else
+                            log "manual start active; starting engine"
+                        fi
                         start_xray
                     elif [ "$(cat "$ENGINE_TARGET_FILE" 2>/dev/null)" != "$(engine_target_string)" ]; then
                         switch_engine_target
@@ -2862,7 +2855,7 @@ do_job() {
             # Trigger rules or the trigger switch were just saved: re-arm and
             # act on the active network right away (no settling for an
             # explicit user action).
-            rm -f "$TRIGGER_SUPPRESSED_FLAG"
+            rm -f "$TRIGGER_SUPPRESSED_FLAG" "$MANUAL_START_FLAG"
             refresh_trigger_state
             network_trigger_enabled || return 0
             record_trigger_decision
@@ -2882,27 +2875,36 @@ do_job() {
             return 0
             ;;
         force_start)
-            # Dashboard Start: (re)start with freshly written configs and the
-            # routing rules rebuilt, regardless of the previous enabled state.
-            rm -f "$TRIGGER_SUPPRESSED_FLAG"
+            # Dashboard Start: (re)start with the Dashboard's freshly written
+            # config even when passive trigger rules don't match this network;
+            # the next network change hands control back to the trigger.
+            rm -f "$TRIGGER_SUPPRESSED_FLAG" "$MANUAL_START_FLAG"
             refresh_trigger_state
+            if active_now=$(get_active_interface); then
+                printf '%s
+' "$active_now" > "$MANUAL_START_FLAG"
+            fi
             record_trigger_decision
             touch "$ENABLED_FLAG"
             hold_traffic
-            stop_xray true
-            start_xray || log "force_start: start failed"
+            if is_proc_running "xray"; then
+                stop_xray true
+            else
+                clear_routing_rules
+            fi
+            start_xray true || log "force_start: start failed"
             release_traffic
             return 0
             ;;
         stop)
             touch "$TRIGGER_SUPPRESSED_FLAG"
             refresh_trigger_state
-            rm -f "$TRIGGER_DECISION_FILE" "$TRIGGER_SETTLE_FILE"
+            rm -f "$TRIGGER_DECISION_FILE" "$TRIGGER_SETTLE_FILE" "$MANUAL_START_FLAG"
             stop_xray
             return 0
             ;;
         arm_trigger)
-            rm -f "$TRIGGER_SUPPRESSED_FLAG" "$TRIGGER_DECISION_FILE" "$TRIGGER_SETTLE_FILE"
+            rm -f "$TRIGGER_SUPPRESSED_FLAG" "$TRIGGER_DECISION_FILE" "$TRIGGER_SETTLE_FILE" "$MANUAL_START_FLAG"
             refresh_trigger_state
             if network_trigger_enabled; then
                 touch "$ENABLED_FLAG"
@@ -2913,7 +2915,7 @@ do_job() {
             # Turning the trigger off leaves the engine as it is: a running
             # engine keeps running as a manual session, a stopped one stays
             # stopped. Stop remains the explicit way to turn it off.
-            rm -f "$TRIGGER_SUPPRESSED_FLAG" "$TRIGGER_DECISION_FILE" "$TRIGGER_SETTLE_FILE"
+            rm -f "$TRIGGER_SUPPRESSED_FLAG" "$TRIGGER_DECISION_FILE" "$TRIGGER_SETTLE_FILE" "$MANUAL_START_FLAG"
             refresh_trigger_state
             if ! is_proc_running "xray"; then
                 rm -f "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
@@ -2977,7 +2979,7 @@ do_job() {
             # refresh its heartbeat.
             if [ "$LATENCY_MONITOR_PID" -gt 0 ] 2>/dev/null \
                 && [ -d "/proc/$LATENCY_MONITOR_PID" ] && [ -f "$TIME_RES_FILE" ]; then
-                date +%s > "$LATENCY_HB_FILE"
+                date +%s > "$LATENCY_HB_FILE.tmp" && mv -f "$LATENCY_HB_FILE.tmp" "$LATENCY_HB_FILE"
                 return 0
             fi
             stop_latency_monitor
@@ -2995,7 +2997,7 @@ do_job() {
         latency_heartbeat)
             # Refreshed by the UI while its Latency tab is open; the probe
             # loop exits on its own once these stop arriving.
-            [ -f "$LATENCY_HB_FILE" ] && date +%s > "$LATENCY_HB_FILE"
+            [ -f "$LATENCY_HB_FILE" ] && { date +%s > "$LATENCY_HB_FILE.tmp" && mv -f "$LATENCY_HB_FILE.tmp" "$LATENCY_HB_FILE"; }
             return 0
             ;;
         reset_mobile_network)

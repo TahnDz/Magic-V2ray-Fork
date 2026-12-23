@@ -1,7 +1,7 @@
 id=magic_v2ray
 name=Magic V2Ray
-version=v1.30.0 & Xray-core@v26.12.22
-versionCode=178
+version=v1.30.1 & Xray-core@v26.12.22
+versionCode=179
 author=HuskyDG @vincentng295
 description=A system-level transparent proxy routing engine using Xray-core. Manage your configurations in KSU webui!
 debug=0

@@ -1,3 +1,35 @@
+# Magic V2Ray v1.30.1 Release Notes
+
+Fixes stability, startup speed, latency, DNS and Spoof SNI issues verified
+directly on Android 16:
+
+- **Dedicated outbound DNS (`purpose: ["outbound"]`):** Xray's own proxy
+  server lookups now use dedicated direct resolvers (`1.1.1.1`, Cloudflare
+  DoH, Google DoH) routed straight to `direct` ahead of all rules, instead
+  of competing with FakeDNS / proxy DoH and stalling for seconds.
+- **Isolate all Xray sockets via GID `9999`:** Xray runs with `uid=0`
+  (keeping `CAP_NET_RAW`/`CAP_NET_ADMIN` for Spoof SNI, `decoy222` and
+  `openxtun`) and `gid=9999` (`busybox setuidgid 0:9999`). `XRAY_MARK`
+  stamps every non-loopback socket owned by gid `9999` with `fwmark 255`
+  and returns immediately — so `+local` DNS (`https+local://`,
+  `quic+local://`), `decoy222` TTL probes and raw spoof packets never loop
+  back into `xraytun0`.
+- **Faster start/stop:** `apply_routing_rules` and `clear_routing_rules`
+  now commit iptables via `iptables-restore --noflush -w` and ip rules via
+  `ip -batch -`, with shell-builtin sysctl reads and 0.1s TUN polling.
+- **Dashboard Start (`force_start`) always starts:** pressing Start on the
+  Dashboard overrides non-matching passive trigger rules on the active
+  interface and skips the ICMP reachability probe; changing networks,
+  pressing Stop, or re-saving trigger rules hands control back to the
+  trigger.
+- **Real keep-alive ping & atomic latency monitor:** both the Latency tab
+  monitor and per-node HTTP check send a warm-up request followed by a
+  timed keep-alive request (matching real RTT, ~75–120 ms on Wi-Fi instead
+  of counting cold TLS/decoy handshakes). Heartbeat and `time_res` writes
+  are atomic so concurrent reads can never kill the monitor.
+- **Avoid FD 9 collision:** `MV_FAKEDNS_MAPS_FD` uses fd 8 (fd 9 is held
+  open by `service.sh` for the log pipe).
+
 # Magic V2Ray v1.30.0 Release Notes
 
 Syncs upstream v7.1–v8.0 features into the Magisk/KSU shell module,

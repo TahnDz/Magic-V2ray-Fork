@@ -1396,6 +1396,38 @@ function _dnsServerRouteTarget(addr) {
 // goes via settings.dnsViaProxy — instead of every upstream sharing one blanket
 // choice. Only meaningful in "Local DNS" (structured) mode, since legacy
 // mode has no domestic/foreign distinction to preserve.
+// Dedicated resolvers for Xray's own outbound dials (proxy server domain,
+// dialerProxy targets). Scoped to purpose: ["outbound"] so they never answer
+// app queries, and always routed direct so dnsViaProxy / FakeDNS cannot deadlock
+// or slow down connecting to the proxy server.
+const DEFAULT_OUTBOUND_DNS = [
+    "1.1.1.1",
+    "https://one.one.one.one/dns-query",
+    "https://dns.google/dns-query"
+];
+
+function _buildOutboundDnsServers() {
+    return DEFAULT_OUTBOUND_DNS.map((addr, idx) => {
+        const id = "outbound-dns-" + (idx + 1);
+        return {
+            id,
+            tag: id,
+            address: addr,
+            purpose: ["outbound"],
+            timeoutMs: idx === 0 ? 2000 : 3000,
+            skipFallback: true
+        };
+    });
+}
+
+function _buildOutboundDnsRoutingRules() {
+    return _buildOutboundDnsServers().map(s => ({
+        "type": "field",
+        "inboundTag": [s.tag],
+        "outboundTag": "direct"
+    }));
+}
+
 function _buildDnsUpstreamRoutingRules(settings) {
     if (!settings || !settings.localDns) return [];
 
@@ -2319,6 +2351,11 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         }
     }
 
+    // Outbound-resolve servers (purpose: ["outbound"]) in both modes: resolves
+    // the proxy server's own domain directly without hitting FakeDNS or looping
+    // through proxy DNS.
+    dnsServers.push(..._buildOutboundDnsServers());
+
     // routing.domainStrategy: honor an explicit Xray strategy from the Routing
     // tab; any other value (missing, corrupted, or the removed "auto" saved by
     // older versions) falls back to "AsIs".
@@ -2408,6 +2445,8 @@ function convert_uri_to_xray_json(uri, optional_settings) {
             "domainStrategy": routingDomainStrategy,
             ...(policyGroups.balancers.length ? { "balancers": policyGroups.balancers } : {}),
             "rules": [
+                // Outbound-resolve servers always go direct, ahead of every other rule.
+                ..._buildOutboundDnsRoutingRules(),
                 // Hijack ON: the client DNS rule must be FIRST so that no custom
                 // rule (or the private-network bypass) can catch port-53 traffic
                 // before it reaches dns-out. Hijack OFF: it stays further down.
