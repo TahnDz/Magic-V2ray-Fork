@@ -150,6 +150,18 @@ jobs:
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y zip bash
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+
+      - name: Cache built xray binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            bin/*/xray
+            bin/*/xray.version
+          key: xray-bins-${{ hashFiles('build.sh', 'module.prop') }}
+
       # Prerelease builds get "x-alpha-build-<8-char commit hash> & Xray-core@vX"
       # so the zip filename and the module.prop shipped inside it identify the
       # exact commit. The Xray-core part is kept from module.prop (build.sh

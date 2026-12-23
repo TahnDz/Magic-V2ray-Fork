@@ -179,24 +179,43 @@
 
                 <div class="settings-group-box">
                     <div class="setting-item-row toggle-row">
+                        <label for="set-auto-spoof"><span data-i18n="lbl_auto_spoof">Auto Spoof SNI</span><small data-i18n="hint_auto_spoof">TLS nodes that connect to a domain other than their SNI send that domain as a decoy SNI</small></label>
+                        <input type="checkbox" id="set-auto-spoof">
+                    </div>
+                </div>
+
+                <div class="settings-group-box">
+                    <div class="setting-item-row toggle-row">
                         <h4 data-i18n="group_fragment">Firewall Fragment (Anti-DPI)</h4>
                         <input type="checkbox" id="set-fragment" onchange="toggleSubSettingField('set-fragment', 'fragment-sub-fields')">
                     </div>
                     <div id="fragment-sub-fields" class="sub-setting-panel">
                         <div class="setting-item-row">
-                            <label data-i18n="lbl_frag_packets">Fragment Packets Target</label>
+                            <label data-i18n="lbl_frag_packets">Fragment packets target</label>
                             <select id="set-fragment-packets">
                                 <option value="tlshello">tlshello</option>
+                                <option value="1-3">1-3</option>
                             </select>
                         </div>
                         <div class="setting-item-row">
-                            <label data-i18n="lbl_frag_length">Fragment Length (min-max)</label>
+                            <label data-i18n="lbl_frag_length">Fragment length (min-max)</label>
                             <input type="text" id="set-fragment-length" placeholder="50-100">
                         </div>
                         <div class="setting-item-row">
-                            <label data-i18n="lbl_frag_interval">Fragment Interval (min-max)</label>
+                            <label data-i18n="lbl_frag_interval">Fragment interval (min-max)</label>
                             <input type="text" id="set-fragment-interval" placeholder="10-20">
                         </div>
+                        <div class="setting-item-row">
+                            <label data-i18n="lbl_frag_maxsplit">Max split (empty = unlimited)</label>
+                            <input type="text" id="set-fragment-maxsplit" placeholder="0">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="settings-group-box">
+                    <div class="setting-item-row toggle-row">
+                        <label for="set-tcpfastopen"><span data-i18n="lbl_tcpfastopen">TCP Fast Open</span><small data-i18n="desc_tcpfastopen">Send data already in the SYN of the connection to the server (sockopt.tcpFastOpen). Needs kernel and server support</small></label>
+                        <input type="checkbox" id="set-tcpfastopen">
                     </div>
                 </div>
 
@@ -232,7 +251,14 @@
 
                         <div class="setting-item-row" id="dns-row-servers">
                             <label><span data-i18n="lbl_dns_servers">DNS servers</span><small id="dns-servers-summary"></small></label>
-                            <button type="button" class="btn-dns-configure" onclick="openDnsModal()" data-i18n="btn_configure">Configure</button>
+                            <select id="set-dns-preset" onchange="syncDnsPreset()">
+                                <option value="auto" data-i18n="dns_preset_auto">Auto (by country)</option>
+                                <option value="global" data-i18n="dns_preset_global">Global</option>
+                                <option value="chinese" data-i18n="dns_preset_chinese">Chinese</option>
+                                <option value="russian" data-i18n="dns_preset_russian">Russian</option>
+                                <option value="custom" data-i18n="dns_preset_custom">Custom</option>
+                            </select>
+                            <button type="button" class="btn-dns-configure" id="btn-dns-configure" onclick="openDnsModal()" data-i18n="btn_configure">Configure</button>
                         </div>
 
                     </div>
@@ -310,8 +336,9 @@
                     </div>
                     <div class="setting-item-row toggle-row">
                         <label for="set-allowtether"><span data-i18n="lbl_allowtether">Allow Tether from Proxy</span><small data-i18n="desc_allowtether">Route tethered/hotspot clients through the proxy. Disable to let them bypass the proxy and use the direct connection.</small></label>
-                        <input type="checkbox" id="set-allowtether" checked>
+                        <input type="checkbox" id="set-allowtether" checked onchange="updateTetherOffloadWarning()">
                     </div>
+                    <div class="hosts-panel-warn" id="tether-offload-warning" style="display:none;" data-i18n="warn_tether_offload">Tethering hardware acceleration (offload) looks enabled. It forwards hotspot traffic in hardware and bypasses the proxy, so clients may skip the proxy or lose their connection, especially while the screen is off. Turn it off in Developer options → Tethering hardware acceleration.</div>
                     <div class="setting-item-row toggle-row">
                         <label for="set-bypassvpn"><span data-i18n="lbl_bypassvpn">Bypass VpnService</span><small data-i18n="desc_bypassvpn">Let VpnService handle packets first (tun0 / tun+). Only the VPN app's own outgoing traffic is then handled by Xray.</small></label>
                         <input type="checkbox" id="set-bypassvpn" checked>
@@ -1152,6 +1179,39 @@
                             <option value="h3">h3</option>
                         </select>
                     </div>
+                    <div class="edit-item-field" id="spoof-toggle-field">
+                        <div class="setting-item-row toggle-row">
+                            <label for="edit-spoof-enabled"><span data-i18n="lbl_spoof">Spoof SNI</span><small data-i18n="hint_spoof">Fake SNI sent before the real handshake</small></label>
+                            <input type="checkbox" id="edit-spoof-enabled" onchange="onSpoofToggle()">
+                        </div>
+                    </div>
+                    <div id="spoof-fields" style="display:none">
+                        <div class="edit-item-field">
+                            <label data-i18n="lbl_spoof_domain">Spoof domain</label>
+                            <input type="text" id="edit-spoof" placeholder="www.speedtest.com">
+                        </div>
+                        <div class="edit-item-field">
+                            <label data-i18n="lbl_spoof_method">Spoof method</label>
+                            <select id="edit-spoof-method" onchange="updateSpoofUi()">
+                                <option value="wrong-sequence">wrong-sequence</option>
+                                <option value="wrong-checksum">wrong-checksum</option>
+                                <option value="wrong-ack">wrong-ack</option>
+                                <option value="wrong-md5">wrong-md5</option>
+                                <option value="wrong-timestamp">wrong-timestamp</option>
+                                <option value="low-ttl">low-ttl</option>
+                                <option value="decoy222">decoy222</option>
+                            </select>
+                        </div>
+                        <div class="edit-item-field">
+                            <label data-i18n="lbl_spoof_count">Spoof count</label>
+                            <input type="number" id="edit-spoof-count" min="1" step="1" placeholder="1">
+                        </div>
+                        <div class="edit-item-field">
+                            <label data-i18n="lbl_spoof_ttl">Spoof TTL</label>
+                            <input type="number" id="edit-spoof-ttl" min="1" max="255" step="1" placeholder="auto">
+                            <small class="field-hint" data-i18n="hint_spoof_ttl">low-ttl and decoy222: IP TTL of the fake packet, lower than the hop count to the server. Empty: measured automatically</small>
+                        </div>
+                    </div>
                 </div>
 
                 <div id="subfields-tls-only" class="conditional-fields">
@@ -1520,6 +1580,7 @@
                         <option value="roundRobin" data-i18n="pg_type_roundRobin">Round robin (roundRobin)</option>
                         <option value="leastPing" data-i18n="pg_type_leastPing">Lowest ping (leastPing)</option>
                         <option value="leastLoad" data-i18n="pg_type_leastLoad">Most stable (leastLoad)</option>
+                        <option value="failover" data-i18n="pg_type_failover">Failover (node order)</option>
                     </select>
                 </div>
                 <div class="edit-item-field">

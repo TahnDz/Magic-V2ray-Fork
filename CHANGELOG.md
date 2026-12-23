@@ -1,3 +1,53 @@
+# Magic V2Ray v1.30.0 Release Notes
+
+Syncs upstream v7.1–v8.0 features into the Magisk/KSU shell module,
+including the new SNI spoofing modes, updated Xray-core v26.12.22,
+TCP finalmask fragmentation, and DNS/routing presets.
+
+## Xray-core & anti-DPI
+
+- Updated Xray-core to v26.12.22 built from upstream's fork (with SNI
+  spoofing, FakeDNS persistence and DoT support).
+- Added **Spoof SNI** in the node editor with all spoof methods:
+  `wrong-sequence`, `wrong-checksum`, `wrong-ack`, `wrong-md5`,
+  `wrong-timestamp`, `low-ttl` and `decoy222`, automatic TTL measurement
+  when TTL is left empty, and server-domain suggestion on toggle.
+- Added global **Auto Spoof SNI** (Traffic settings) for TLS nodes whose
+  connect address differs from their SNI (`decoy222`).
+- Moved global Fragment from deprecated `sockopt.fragment` to TCP
+  `finalmask.tcp`, added `1-3` packet target and configurable Max split.
+- Added **TCP Fast Open** (`sockopt.tcpFastOpen`) toggle in Traffic settings.
+- Updated VMess, VLESS and Trojan outbounds to Xray-core 26.x flat settings,
+  replaced `blackhole` with `freedom` firewall block, aligned outbound
+  dialing with `direct` sockopt, and defaulted WireGuard to `noKernelTun`.
+
+## DNS, routing & policy groups
+
+- Added built-in **DNS presets** (`Auto (by country)`, Global, Chinese,
+  Russian, Custom) and **country-aware routing presets** (Auto, Global,
+  China, Russia, Iran) in the routing reset dialog.
+- Turning DNS Configuration off now cleanly applies defaults without wiping
+  saved values; FakeDNS sniffing stays active even when general Sniffing is off.
+- Added **Failover (node order)** strategy to policy groups.
+
+## Service & routing fixes
+
+- Persist FakeDNS domain-to-IP mappings across Xray restarts via
+  `MV_FAKEDNS_MAPS_FD` in tmpfs.
+- Bypass upstream interface on-link subnets (`XRAY_UPSTREAM` + prefs
+  5026/5031) so carrier/Wi-Fi intranet addresses are not captured.
+- Exclude UID 1001 (radio/IMS) in IPv6 block mode so VoLTE/SMS stays up.
+- Warn in Network settings when Android tethering hardware offload is on.
+
+## WebUI
+
+- Long-press drag reorder for nodes within a category (preserved on
+  subscription refresh).
+- Subscriptions sharing a hostname now stay separate instead of overwriting
+  each other; re-importing the same link prompts to reload.
+- Poll service status after start/stop/reload until the target state settles.
+- App-like text selection behavior (inputs, logs and code remain selectable).
+
 # Magic V2Ray v1.29.0 Release Notes
 
 Trigger rules can now run a specific configuration on a specific network,

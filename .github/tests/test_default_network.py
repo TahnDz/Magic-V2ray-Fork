@@ -267,6 +267,17 @@ class ProxyTargetTests(unittest.TestCase):
         import json
         self.assertEqual(self.target(json.dumps(self.CONFIG, indent=2)), "proxy.example.com")
 
+    def test_flat_outbound_settings(self):
+        import json
+        flat_cfg = {
+            "dns": {"servers": [{"address": "1.1.1.1"}]},
+            "outbounds": [
+                {"tag": "proxy", "protocol": "vless", "settings": {"address": "flat.example.net", "port": 443, "id": "u"}},
+                {"tag": "direct", "protocol": "freedom"},
+            ],
+        }
+        self.assertEqual(self.target(json.dumps(flat_cfg, indent=2)), "flat.example.net")
+
     def test_minified_config(self):
         import json
         self.assertEqual(self.target(json.dumps(self.CONFIG)), "proxy.example.com")

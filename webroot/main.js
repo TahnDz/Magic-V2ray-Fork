@@ -676,13 +676,14 @@ function _engineTargetLabel(raw) {
     return `${_triggerRuleTitle(rule, index)} → ${target}`;
 }
 
-function updateStatusDisplay() {
+function updateStatusDisplay(done) {
     execShell(`sh ${MODDIR}/proxy_control.sh status`, (status, stderr, errno) => {
         const badge = document.getElementById('service-status');
         const s = (status || 'stopped').trim();
         const paint = (label) => {
             _setStatusBadge(t('status_prefix') + _statusWord(s), label);
             badge.className = `status-badge ${errno === 0 ? 'active' : 'inactive'}`;
+            if (typeof done === 'function') done(s, errno);
         };
         // A previously fetched IP may no longer be valid after a
         // start/stop/node switch.
@@ -738,13 +739,25 @@ async function showCurrentIp() {
     }
 }
  
-function _markStatusPending() {
+// Poll until the expected state ('running' / 'stopped', or null for a single check) is reached,
+// for at most ~12 s, so a restart window never leaves the chip stuck on Stopped.
+let _statusPendingSeq = 0;
+function _markStatusPending(expect = 'running') {
     const badge = document.getElementById('service-status');
     if (!badge) return;
     _setStatusBadge(t('status_loading'), '');
     badge.className = 'status-badge active';
     _clearStatusIp();
-    setTimeout(updateStatusDisplay, 1200);
+    const seq = ++_statusPendingSeq;
+    let tries = 0;
+    const poll = () => {
+        if (seq !== _statusPendingSeq) return;
+        updateStatusDisplay((st) => {
+            if (seq !== _statusPendingSeq) return;
+            if (expect && st !== expect && ++tries < 12) setTimeout(poll, 1000);
+        });
+    };
+    setTimeout(poll, 1200);
 }
 
 // Only these verbs may be forwarded to proxy_control.sh. `action` reaches us
@@ -787,8 +800,9 @@ async function toggleService(action) {
         console.error('[toggleService] refusing unknown action:', action);
         return;
     }
+    const expect = action === 'stop' ? 'stopped' : action === 'reload' ? 'running' : null;
     execShell(`sh ${MODDIR}/proxy_control.sh ${action}`, () => {
-        _markStatusPending();
+        _markStatusPending(expect);
     });
 }
 
@@ -828,18 +842,45 @@ const extractUrisFromText = (text) => {
     return uris;
 };
  
+const _subFetchingUrls = new Map();
+
+function _freeSubscriptionName(host) {
+    let name = host, i = 2;
+    while (name in profiles || _subFetchingUrls.has(name)) name = `${host} (${i++})`;
+    return name;
+}
+
+// The hostname is only a suggested display name. Two different links on the same
+// host get separate categories; re-importing the exact same URL asks to reload.
+function _importSubscriptionUrl(url) {
+    let link;
+    try { link = new URL(url); }
+    catch (e) { showToast(t('toast_invalid_sub'), 'error'); return false; }
+
+    const sameLink = (other) => {
+        if (!other) return false;
+        try { return new URL(other).href === link.href; } catch (e) { return false; }
+    };
+    for (const pending of _subFetchingUrls.values()) {
+        if (sameLink(pending)) return true;
+    }
+    const existing = Object.keys(profiles).find(c => sameLink(profiles[c]?.url));
+    if (existing) {
+        showConfirm(t('confirm_refresh_sub', { name: existing }), { okText: t('menu_reload') }).then(ok => {
+            if (ok && sameLink(profiles[existing]?.url)) reloadCategory(existing);
+        });
+    } else {
+        fetchSubscription(_freeSubscriptionName(link.hostname), url);
+    }
+    return true;
+}
+
 function processImport() {
     const input = document.getElementById('import-input').value.trim();
     if (!input) return showToast(t('toast_empty_import'), "error");
 
     if (input.startsWith('http://') || input.startsWith('https://')) {
-        let domain;
-        try {
-            domain = new URL(input).hostname;
-        } catch (e) {
-            return showToast(t('toast_invalid_sub'), "error");
-        }
-        fetchSubscription(domain, input);
+        if (!_importSubscriptionUrl(input)) return;
     } else {
         const xrayConfigs = extractUrisFromText(input);
         parseAndAppendNodes("Manual", xrayConfigs, null);
@@ -849,6 +890,9 @@ function processImport() {
 }
 
 async function fetchSubscription(category, url, isReload = false) {
+    if (_subFetchingUrls.has(category)) return;
+    const original = profiles[category], originalUrl = original?.url;
+    _subFetchingUrls.set(category, url);
     const status = await execShellAsync(`sh ${MODDIR}/proxy_control.sh status`);
     const viaProxy = (status === 'running') ? "--socks5-hostname 127.17.1.3:808" : "";
 
@@ -875,6 +919,7 @@ async function fetchSubscription(category, url, isReload = false) {
                 `--max-time 15 ${shQuote(url)}`;
 
     execShell(cmd, (out) => {
+        _subFetchingUrls.delete(category);
         hideLoading();
 
         let res = out || '';
@@ -908,6 +953,8 @@ async function fetchSubscription(category, url, isReload = false) {
         // Quota / expiry from the Subscription-Userinfo response header, stored before
         // parseAndAppendNodes() so its single saveProfiles()/renderProfiles() includes it.
         // A reload without the header clears a stale value.
+        if (original && (profiles[category] !== original || original.url !== originalUrl)) return renderProfiles();
+        if (!original && profiles[category]) category = _freeSubscriptionName(category);
         if (uris.length) {
             if (!profiles[category]) profiles[category] = { url: url, nodes: [] };
             const usage = parseSubUserinfo(userinfo);
@@ -1013,6 +1060,7 @@ function parseAndAppendNodes(category, xrayConfigs, url = null, isReload = false
     // every node a fresh random id, which silently dropped the Dashboard
     // selection and every trigger rule pointing into the subscription.
     const previousIds = new Map();
+    const customOrder = isReload && profiles[category]?.customOrder ? profiles[category].nodes.slice() : null;
     if (isReload && profiles[category]) {
         (profiles[category].nodes || []).forEach(n => {
             const key = buildNodeKey(n);
@@ -1045,6 +1093,8 @@ function parseAndAppendNodes(category, xrayConfigs, url = null, isReload = false
             }
         }
     });
+
+    if (customOrder) profiles[category].nodes = _keepNodeOrder(customOrder, profiles[category].nodes);
 
     if (isReload) {
         showToast(t('toast_reload_success', { count: profiles[category].nodes.length, cat: category }), "success");
@@ -1366,9 +1416,14 @@ function _collectRouteNodeUris() {
     return map;
 }
 
+// "DNS Configuration" off: its settings are ignored and the defaults apply (the saved values are kept).
+function dnsSettingsFor(settings) {
+    return applyDnsPreset(settings && settings.localDns ? settings : Object.assign({}, settings, DNS_SETTINGS_DEFAULTS));
+}
+
 function _resolveXrayConfig(rawUri) {
     // A copy, so routeNodeUris never leaks into the persisted advSettings.
-    const genSettings = Object.assign({}, advSettings, {
+    const genSettings = Object.assign({}, dnsSettingsFor(advSettings), {
         routeNodeUris: _collectRouteNodeUris(),
         policyGroupsResolved: _collectPolicyGroupsResolved()
     });
@@ -1542,9 +1597,186 @@ function openNodeTrigger(category, node) {
     openTriggerRuleModal(-1, { category, id: node.id, name: node.name || node.address || node.id });
 }
 
+function _keepNodeOrder(previous, nodes) {
+    const rank = new Map();
+    const taken = new Set();
+    const match = (keyOf, uniqueOnly) => {
+        const olds = new Map(), news = new Map();
+        const add = (map, key, value) => map.has(key) ? map.get(key).push(value) : map.set(key, [value]);
+        previous.forEach((n, i) => { if (!taken.has(i)) add(olds, keyOf(n), i); });
+        nodes.forEach(n => { if (!rank.has(n)) add(news, keyOf(n), n); });
+        news.forEach((list, key) => {
+            const from = olds.get(key);
+            if (!from || (uniqueOnly && (from.length > 1 || list.length > 1))) return;
+            list.slice(0, from.length).forEach((n, i) => { rank.set(n, from[i]); taken.add(from[i]); });
+        });
+    };
+    match(n => JSON.stringify([n.id, n.name]));
+    match(n => n.id);
+    match(n => JSON.stringify([n.protocol, n.name]), true);
+    const at = n => rank.has(n) ? rank.get(n) : previous.length;
+    return nodes.slice().sort((a, b) => at(a) - at(b));
+}
+
+function _scrollParentOf(el) {
+    for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+        const oy = getComputedStyle(p).overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && p.scrollHeight > p.clientHeight) return p;
+    }
+    return document.scrollingElement || document.documentElement;
+}
+
+function _startDragSort(e, container, item, itemSelector, opts) {
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeAllMenus();
+
+    const handle = e.currentTarget;
+    const siblings = () => Array.from(container.children).filter(c => c.matches(itemSelector));
+    const fromIndex = siblings().indexOf(item);
+    if (fromIndex < 0) return;
+
+    try { handle.setPointerCapture(e.pointerId); } catch (_) { }
+    item.classList.add('drag-sorting');
+    if (opts.containerClass) container.classList.add(opts.containerClass);
+
+    const scroller = _scrollParentOf(item);
+    let lastY = e.clientY;
+    let rafId = 0;
+
+    const _recapture = () => {
+        if (!handle.isConnected) return;
+        try { if (!handle.hasPointerCapture(e.pointerId)) handle.setPointerCapture(e.pointerId); } catch (_) { }
+    };
+
+    const place = () => {
+        const others = siblings().filter(s => s !== item);
+        let before = null;
+        for (const s of others) {
+            const r = s.getBoundingClientRect();
+            if (lastY < r.top + r.height / 2) { before = s; break; }
+        }
+        if (before) {
+            if (item.nextElementSibling !== before) container.insertBefore(item, before);
+        } else if (others.length) {
+            const last = others[others.length - 1];
+            if (last.nextElementSibling !== item) last.after(item);
+        }
+        _recapture();
+    };
+
+    const tick = () => {
+        if (!item.isConnected) return finish(false);
+        const box = scroller === document.scrollingElement || scroller === document.documentElement
+            ? { top: 0, bottom: window.innerHeight }
+            : scroller.getBoundingClientRect();
+        const zone = 70, maxStep = 18;
+        let dy = 0;
+        if (lastY < box.top + zone) dy = -maxStep * (1 - Math.max(0, lastY - box.top) / zone);
+        else if (lastY > box.bottom - zone) dy = maxStep * (1 - Math.max(0, box.bottom - lastY) / zone);
+        if (dy) { scroller.scrollTop += dy; place(); }
+        rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+
+    const onMove = (ev) => {
+        if (ev.pointerId !== e.pointerId) return;
+        lastY = ev.clientY;
+        place();
+    };
+    const finish = (commit) => {
+        cancelAnimationFrame(rafId);
+        document.removeEventListener('pointermove', onMove, true);
+        document.removeEventListener('pointerup', onUp, true);
+        document.removeEventListener('pointercancel', onCancel, true);
+        try { handle.releasePointerCapture(e.pointerId); } catch (_) { }
+        item.classList.remove('drag-sorting');
+        if (opts.containerClass) container.classList.remove(opts.containerClass);
+        const toIndex = siblings().indexOf(item);
+        if (commit && toIndex !== fromIndex && toIndex >= 0) opts.onDrop(fromIndex, toIndex);
+        else if (toIndex !== fromIndex && opts.onCancel) opts.onCancel();
+        if (opts.onEnd) opts.onEnd();
+    };
+    const onUp = (ev) => { if (ev.pointerId === e.pointerId) finish(true); };
+    const onCancel = (ev) => { if (ev.pointerId === e.pointerId) finish(false); };
+    document.addEventListener('pointermove', onMove, true);
+    document.addEventListener('pointerup', onUp, true);
+    document.addEventListener('pointercancel', onCancel, true);
+}
+
+const LONG_PRESS_MS = 400;
+const LONG_PRESS_SLOP = 10;
+let _longPressDragging = false;
+let _longPressClickBlockUntil = 0;
+
+function _initLongPressSort(container) {
+    if (container._longPressSortReady) return;
+    container._longPressSortReady = true;
+    container.addEventListener('touchmove', (e) => {
+        if (_longPressDragging) e.preventDefault();
+    }, { passive: false });
+    container.addEventListener('contextmenu', (e) => {
+        if (e.target.closest('.nodes-list .config-item')) e.preventDefault();
+    });
+    container.addEventListener('click', (e) => {
+        if (Date.now() < _longPressClickBlockUntil) { e.preventDefault(); e.stopPropagation(); }
+    }, true);
+}
+
+function _attachLongPressSort(list, item, onDrop) {
+    item.addEventListener('pointerdown', (e) => {
+        if (_longPressDragging || !e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+        if (e.target.closest('.node-actions-container')) return;
+        _longPressClickBlockUntil = 0;
+        const { pointerId, clientX, clientY } = e;
+        const abort = () => {
+            clearTimeout(timer);
+            document.removeEventListener('pointermove', onMove, true);
+            document.removeEventListener('pointerup', abort, true);
+            document.removeEventListener('pointercancel', abort, true);
+        };
+        const onMove = (ev) => {
+            if (ev.pointerId === pointerId &&
+                Math.hypot(ev.clientX - clientX, ev.clientY - clientY) > LONG_PRESS_SLOP) abort();
+        };
+        const timer = setTimeout(() => {
+            abort();
+            if (!item.isConnected || _longPressDragging) return;
+            _longPressClickBlockUntil = Infinity;
+            _startDragSort({
+                currentTarget: item, pointerId, clientY, pointerType: e.pointerType, button: 0,
+                preventDefault() {}, stopPropagation() {}
+            }, list, item, '.config-item', {
+                onDrop,
+                onCancel: renderProfiles,
+                onEnd: () => {
+                    _longPressDragging = false;
+                    _longPressClickBlockUntil = Date.now() + 350;
+                }
+            });
+            _longPressDragging = item.classList.contains('drag-sorting');
+        }, LONG_PRESS_MS);
+        document.addEventListener('pointermove', onMove, true);
+        document.addEventListener('pointerup', abort, true);
+        document.addEventListener('pointercancel', abort, true);
+    });
+}
+
+function dropNode(category, nodes, from, to) {
+    const cat = profiles[category];
+    if (!cat || cat.nodes !== nodes || !nodes[from]) return renderProfiles();
+    const [moved] = nodes.splice(from, 1);
+    nodes.splice(to, 0, moved);
+    cat.customOrder = true;
+    saveProfiles();
+    renderProfiles();
+}
+
 function renderProfiles() {
     _migrateLegacyPolicyGroups();
     const container = document.getElementById('profiles-container');
+    _initLongPressSort(container);
     container.innerHTML = "";
     container.appendChild(_mkDirectNodeItem());
     const categories = Object.keys(profiles).filter(c => profiles[c]?.nodes?.length > 0 || profiles[c]?.custom);
@@ -1621,6 +1853,8 @@ function renderProfiles() {
             const isChain = node.protocol === 'chain';
             const item = document.createElement('div');
             item.className = `config-item${isSelected ? ' selected' : ''}`;
+            _attachLongPressSort(listNode, item,
+                (from, to) => dropNode(category, profiles[category].nodes, from, to));
 
             // Chain nodes show hop labels instead of address:port
             const isGroup = _isGroupNode(node);
@@ -1816,6 +2050,30 @@ function _normalizeFinalMask(v) {
     }
 }
 
+// Turning Spoof SNI on suggests the server's own domain as the spoof domain.
+// An existing value is kept, and an IP address is never suggested.
+function onSpoofToggle() {
+    const spoof = document.getElementById('edit-spoof');
+    if (document.getElementById('edit-spoof-enabled').checked && !spoof.value.trim()) {
+        const address = document.getElementById('edit-address').value.trim();
+        if (address.includes('.') && !isIpAddr(address.replace(/^\[|\]$/g, ''))) spoof.value = address;
+    }
+    updateSpoofUi();
+}
+
+function updateSpoofUi() {
+    const on = !!document.getElementById('edit-spoof-enabled')?.checked;
+    const box = document.getElementById('spoof-fields');
+    if (box) box.style.display = on ? '' : 'none';
+    const method = document.getElementById('edit-spoof-method');
+    if (!method) return;
+    const decoy = method.value === 'decoy222';
+    const count = document.getElementById('edit-spoof-count');
+    if (count) count.disabled = decoy;
+    const ttl = document.getElementById('edit-spoof-ttl');
+    if (ttl) ttl.placeholder = 'auto';
+}
+
 function getFullNodeDetails(node) {
     const uri = node.rawUri.trim();
     const protocol = node.protocol;
@@ -1878,6 +2136,7 @@ function getFullNodeDetails(node) {
         pcs: "",
         ech: "",
         vcn: "",
+        spoof: "", spoofMethod: "wrong-sequence", spoofCount: "1", spoofTTL: "",
         alterId: "0",
         headerType: "none",
         // WireGuard
@@ -1928,6 +2187,10 @@ function getFullNodeDetails(node) {
             d.pcs = c.pcs || "";
             d.ech = c.ech || "";
             d.vcn = c.vcn || "";
+            d.spoof = c.spoof || "";
+            d.spoofMethod = c.spoofMethod || "wrong-sequence";
+            d.spoofCount = c.spoofCount !== undefined ? String(c.spoofCount) : "1";
+            d.spoofTTL = c.spoofTTL !== undefined ? String(c.spoofTTL) : "";
             d.alterId = c.aid !== undefined ? String(c.aid) : "0";
             d.headerType = c.type || "none";
             // Per-network fields
@@ -1994,6 +2257,10 @@ function getFullNodeDetails(node) {
             d.sni = p.get('sni') || '';
             d.alpn = p.get('alpn') || '';
             d.fingerprint = p.get('fp') || 'chrome';
+            d.spoof = p.get('spoof') || '';
+            d.spoofMethod = p.get('spoofMethod') || 'wrong-sequence';
+            d.spoofCount = p.get('spoofCount') || '1';
+            d.spoofTTL = p.get('spoofTTL') || '';
             d.allowInsecure = p.get('insecure') === '1' || p.get('allowInsecure') === '1' || p.get('allowInsecure') === 'true';
             d.pcs = p.get('pcs') || '';
             d.ech = p.get('ech') || '';
@@ -2091,6 +2358,10 @@ function getFullNodeDetails(node) {
                     d.sni = p.get('sni') || '';
                     d.alpn = p.get('alpn') || '';
                     d.fingerprint = p.get('fp') || 'chrome';
+                    d.spoof = p.get('spoof') || '';
+                    d.spoofMethod = p.get('spoofMethod') || 'wrong-sequence';
+                    d.spoofCount = p.get('spoofCount') || '1';
+                    d.spoofTTL = p.get('spoofTTL') || '';
                     d.allowInsecure = p.get('insecure') === '1' || p.get('allowInsecure') === '1' || p.get('allowInsecure') === 'true';
                     d.pcs = p.get('pcs') || '';
                     d.ech = p.get('ech') || '';
@@ -2267,6 +2538,14 @@ function serializeNodeDetailsToUri(d, protocol) {
             if (d.sni) params.set('sni', d.sni);
             if (d.alpn) params.set('alpn', d.alpn);
             if (d.fingerprint) params.set('fp', d.fingerprint);
+            if (d.spoof) {
+                params.set('spoof', d.spoof);
+                params.set('spoofMethod', d.spoofMethod || 'wrong-sequence');
+                params.set('spoofCount', d.spoofCount || '1');
+                if ((d.spoofMethod === 'low-ttl' || d.spoofMethod === 'decoy222') && parseInt(d.spoofTTL, 10) > 0) {
+                    params.set('spoofTTL', String(parseInt(d.spoofTTL, 10)));
+                }
+            }
         }
         if (d.security === 'tls') {
             // "allowInsecure" was removed by Xray-core; never emit it into the exported URI.
@@ -2439,6 +2718,12 @@ function serializeNodeDetailsToUri(d, protocol) {
             if (d.pcs) c.pcs = d.pcs;
             if (d.ech) c.ech = d.ech;
             if (d.vcn) c.vcn = d.vcn;
+            if (d.spoof) {
+                c.spoof = d.spoof;
+                c.spoofMethod = d.spoofMethod || "wrong-sequence";
+                c.spoofCount = parseInt(d.spoofCount, 10) || 1;
+                c.spoofTTL = d.spoofTTL || "";
+            }
         }
         if (d.network === 'tcp') {
             c.type = d.tcpHeaderType || "none";
@@ -2474,6 +2759,14 @@ function serializeNodeDetailsToUri(d, protocol) {
             if (d.sni) params.set('sni', d.sni);
             if (d.alpn) params.set('alpn', d.alpn);
             if (d.fingerprint) params.set('fp', d.fingerprint);
+            if (d.spoof) {
+                params.set('spoof', d.spoof);
+                params.set('spoofMethod', d.spoofMethod || 'wrong-sequence');
+                params.set('spoofCount', d.spoofCount || '1');
+                if ((d.spoofMethod === 'low-ttl' || d.spoofMethod === 'decoy222') && parseInt(d.spoofTTL, 10) > 0) {
+                    params.set('spoofTTL', String(parseInt(d.spoofTTL, 10)));
+                }
+            }
         }
         if (d.security === 'tls') {
             // "allowInsecure" was removed by Xray-core; never emit it into the exported URI.
@@ -2709,7 +3002,7 @@ function _populateEditModal(node, isNew = false) {
         xhttpPath: "/", xhttpExtra: "", xdriveService: "google-drive", xdriveFolder: "", xdriveSecrets: "",
         xdriveExtra: "", finalMask: "", h2Host: "", h2Path: "/", grpcMode: "gun",
         grpcAuth: "", grpcServiceName: "", security: node.security || "none", sni: "",
-        fingerprint: "chrome", alpn: "", publicKey: "", shortId: "", spiderX: "", pqv: "", alterId: "0",
+        fingerprint: "chrome", alpn: "", publicKey: "", shortId: "", spiderX: "", pqv: "", spoof: "", spoofMethod: "wrong-sequence", spoofCount: "1", spoofTTL: "", alterId: "0",
         headerType: "none", wgSecretKey: "", wgPublicKey: "", wgPresharedKey: "",
         wgReserved: "", wgLocalAddress: "172.16.0.2/32", hy2ObfsPassword: "",
         hy2ObfsType: "", hy2MinPacket: "", hy2MaxPacket: "",
@@ -2775,6 +3068,12 @@ function _populateEditModal(node, isNew = false) {
     document.getElementById('edit-security').value = d.security;
     document.getElementById('edit-sni').value = d.sni;
     document.getElementById('edit-fingerprint').value = d.fingerprint;
+    document.getElementById('edit-spoof').value = d.spoof || '';
+    document.getElementById('edit-spoof-method').value = d.spoofMethod || 'wrong-sequence';
+    document.getElementById('edit-spoof-enabled').checked = !!d.spoof;
+    document.getElementById('edit-spoof-count').value = d.spoofCount || '1';
+    document.getElementById('edit-spoof-ttl').value = d.spoofTTL || '';
+    updateSpoofUi();
     _setAlpnSelect('edit-alpn', d.alpn);
     document.getElementById('edit-allowinsecure').checked = !!d.allowInsecure;
     document.getElementById('edit-pcs').value = d.pcs || '';
@@ -2993,6 +3292,10 @@ function _collectEditFormData() {
         security: document.getElementById('edit-security').value,
         sni: document.getElementById('edit-sni').value.trim(),
         fingerprint: document.getElementById('edit-fingerprint').value,
+        spoof: document.getElementById('edit-spoof-enabled').checked ? document.getElementById('edit-spoof').value.trim() : '',
+        spoofMethod: document.getElementById('edit-spoof-method').value,
+        spoofCount: document.getElementById('edit-spoof-count').value.trim() || "1",
+        spoofTTL: document.getElementById('edit-spoof-ttl').value.trim(),
         alpn: document.getElementById('edit-alpn').value.trim(),
         // "allowInsecure" was removed by Xray-core; always save as false, ignoring the (disabled) checkbox.
         allowInsecure: false,
@@ -3788,6 +4091,21 @@ function migrateDnsSettings() {
     if (typeof advSettings.foreignDns !== 'string') {
         advSettings.foreignDns = DEFAULT_FOREIGN_DNS;
     }
+    // Saved before the built-in sets existed: untouched lists are the Chinese set, anything else is Custom.
+    if (typeof advSettings.dnsPreset !== 'string') {
+        const chinese = DNS_PRESETS.chinese;
+        const sameLists = ['directDns', 'directDnsDomains', 'foreignDns']
+            .every(k => advSettings[k] === chinese[k]);
+        advSettings.dnsPreset = sameLists ? 'chinese' : 'custom';
+    }
+}
+
+function syncDnsPreset() {
+    const sel = document.getElementById('set-dns-preset');
+    const custom = !sel || sel.value === 'custom';
+    const btn = document.getElementById('btn-dns-configure');
+    if (btn) btn.style.display = custom ? '' : 'none';
+    updateDnsSummary();
 }
 
 const DNS_LIST_DEFS = [
@@ -3814,10 +4132,13 @@ function parseDnsEntries(str) {
 function updateDnsSummary() {
     const el = document.getElementById('dns-servers-summary');
     if (!el) return;
-    el.textContent = t('dns_summary', {
-        direct: parseDnsEntries(advSettings.directDns).length,
-        domains: parseDnsEntries(advSettings.directDnsDomains).length,
-        proxy: parseDnsEntries(advSettings.foreignDns).length
+    const select = document.getElementById('set-dns-preset');
+    const s = applyDnsPreset(Object.assign({}, advSettings, { dnsPreset: select ? select.value : advSettings.dnsPreset }));
+    const auto = select && select.value === 'auto';
+    el.textContent = (auto ? t(`dns_preset_${resolveDnsPresetName('auto')}`) + ' · ' : '') + t('dns_summary', {
+        direct: parseDnsEntries(s.directDns).length,
+        domains: parseDnsEntries(s.directDnsDomains).length,
+        proxy: parseDnsEntries(s.foreignDns).length
     });
 }
 
@@ -4053,28 +4374,37 @@ function bindSettingsToFormView() {
     // DNS group
     document.getElementById('set-localdns').checked = advSettings.localDns || false;
     document.getElementById('set-fakedns-local').checked = advSettings.fakeDnsLocal || false;
-    updateDnsSummary();
+    document.getElementById('set-dns-preset').value =
+        advSettings.dnsPreset === 'auto' || Object.prototype.hasOwnProperty.call(DNS_PRESETS, advSettings.dnsPreset)
+            ? advSettings.dnsPreset : 'custom';
+    syncDnsPreset();
     updateDnsGroupVisibility();
     
     document.getElementById('set-mux').checked = advSettings.mux;
     document.getElementById('set-mux-connections').value = advSettings.mux_connections;
     toggleSubSettingField('set-mux', 'mux-sub-fields');
 
+    document.getElementById('set-auto-spoof').checked = !!advSettings.auto_spoof_sni;
     document.getElementById('set-fragment').checked = advSettings.fragment;
     document.getElementById('set-fragment-packets').value = advSettings.fragment_packets || "tlshello";
     document.getElementById('set-fragment-length').value = advSettings.fragment_length || "50-100";
     document.getElementById('set-fragment-interval').value = advSettings.fragment_interval || "10-20";
+    document.getElementById('set-fragment-maxsplit').value = advSettings.fragment_maxsplit || "";
     toggleSubSettingField('set-fragment', 'fragment-sub-fields');
+    document.getElementById('set-tcpfastopen').checked = !!advSettings.tcpFastOpen;
 
     document.getElementById('set-mtu').value = advSettings.mtu || 1350;
     bindTriggerSettingsToForm();
     refreshUpstreamIfaceOptions(advSettings.upstreamIface);
     document.getElementById('set-allowtether').checked = advSettings.allowTether !== false;
+    updateTetherOffloadWarning();
     document.getElementById('set-bypassvpn').checked = advSettings.bypassVpnService !== false;
     migrateLanBypassSetting();
     renderLanBypassList();
 
-    if (!Array.isArray(advSettings.routingRules)) advSettings.routingRules = [];
+    // null/missing: fresh install -> country preset. [] stays empty if the user cleared it.
+    if (advSettings.routingRules == null) advSettings.routingRules = buildRoutingPreset('auto');
+    else if (!Array.isArray(advSettings.routingRules)) advSettings.routingRules = [];
     renderRoutingRules();
     syncDomainStrategyForm();
 
@@ -4105,6 +4435,7 @@ function saveAdvancedSettingsForm(isLangOnly = false) {    advSettings.loglevel 
     // DNS group
     advSettings.localDns = document.getElementById('set-localdns').checked;
     advSettings.fakeDnsLocal = document.getElementById('set-fakedns-local').checked;
+    advSettings.dnsPreset = document.getElementById('set-dns-preset').value;
     delete advSettings.vpnDns; // removed setting: drop leftovers from older saved configs
     // The three DNS lists are edited in the DNS servers modal (saveDnsModal)
     // and already live on advSettings.
@@ -4112,10 +4443,13 @@ function saveAdvancedSettingsForm(isLangOnly = false) {    advSettings.loglevel 
     advSettings.mux = document.getElementById('set-mux').checked;
     advSettings.mux_connections = parseInt(document.getElementById('set-mux-connections').value) || 8;
 
+    advSettings.auto_spoof_sni = document.getElementById('set-auto-spoof').checked;
     advSettings.fragment = document.getElementById('set-fragment').checked;
     advSettings.fragment_packets = document.getElementById('set-fragment-packets').value;
     advSettings.fragment_length = document.getElementById('set-fragment-length').value || "50-100";
     advSettings.fragment_interval = document.getElementById('set-fragment-interval').value || "10-20";
+    advSettings.fragment_maxsplit = document.getElementById('set-fragment-maxsplit').value.trim();
+    advSettings.tcpFastOpen = document.getElementById('set-tcpfastopen').checked;
 
     advSettings.mtu = parseInt(document.getElementById('set-mtu').value) || 1350;
 
@@ -4949,6 +5283,20 @@ function sanitizeUpstreamIface(raw) {
 // Fills the dropdown with "Auto" plus the interfaces currently present.
 // A saved name that is not up right now is still listed (marked) so opening
 // the tab never silently rewrites the user's choice to "auto".
+// Hardware tethering offload forwards hotspot traffic in hardware and bypasses
+// netfilter. Android stores the toggle in Settings.Global tether_offload_disabled
+// (1 = disabled; unset/0 = enabled when supported).
+function updateTetherOffloadWarning() {
+    const box = document.getElementById('tether-offload-warning');
+    if (!box) return;
+    const tetherOn = document.getElementById('set-allowtether')?.checked;
+    if (!tetherOn) { box.style.display = 'none'; return; }
+    execShell('settings get global tether_offload_disabled', (out, err, errno) => {
+        const stillWanted = document.getElementById('set-allowtether')?.checked;
+        box.style.display = (errno === 0 && out !== '1' && stillWanted) ? '' : 'none';
+    });
+}
+
 function refreshUpstreamIfaceOptions(selected) {
     const sel = document.getElementById('set-upstreamiface');
     if (!sel) return;
@@ -5454,9 +5802,18 @@ function persistRoutingRules() {
 // included (a deliberate reset, unlike a preset import which keeps locked
 // rules). domainStrategy is a separate setting and is left alone.
 async function resetRoutingRulesToDefault() {
-    const ok = await showConfirm(t('confirm_reset_rules'));
+    const select = document.createElement('select');
+    select.id = 'reset-rules-preset';
+    select.className = 'reset-rules-preset-select';
+    [['auto', t('dns_preset_auto')], ['global', t('dns_preset_global')], ['china', t('dns_preset_chinese')],
+     ['russia', t('dns_preset_russian')], ['iran', t('routing_preset_iran')]]
+        .forEach(([value, label]) => select.add(new Option(label, value)));
+    const answer = showConfirm(t('confirm_reset_rules'));
+    document.getElementById('confirm-modal-message').after(select);
+    const ok = await answer;
+    select.remove();
     if (!ok) return;
-    advSettings.routingRules = JSON.parse(ROUTING_RULES_DEFAULTS_JSON);
+    advSettings.routingRules = buildRoutingPreset(select.value);
     renderRoutingRules();
     persistRoutingRules();
     showToast(t('toast_rules_reset'), 'success');
@@ -6861,7 +7218,8 @@ const POLICY_GROUP_TYPE_KEYS = {
     random: 'pg_type_random',
     roundRobin: 'pg_type_roundRobin',
     leastPing: 'pg_type_leastPing',
-    leastLoad: 'pg_type_leastLoad'
+    leastLoad: 'pg_type_leastLoad',
+    failover: 'pg_type_failover'
 };
 let currentEditingGroupId = null;
 

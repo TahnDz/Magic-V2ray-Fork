@@ -142,6 +142,9 @@ TRIGGER_TIMER_FILE="$RUN_DIR/trigger_timer.pid"
 # One `dumpsys connectivity` snapshot shared by every lookup of one evaluation
 # (first line: epoch seconds it was taken).
 CONN_DUMP_FILE="$RUN_DIR/connectivity.dump"
+FAKEDNS_MAPS_FILE="$RUN_DIR/fakedns.maps"
+UPSTREAM_PREFIX_V4_FILE="$RUN_DIR/upstream_prefixes.v4"
+UPSTREAM_PREFIX_V6_FILE="$RUN_DIR/upstream_prefixes.v6"
 
 # Runtime state files (tmpfs; cleared on every boot)
 PIDFILE="$RUN_DIR/xray.pid"
@@ -764,7 +767,72 @@ apply_mark_rule() {
     $ip    rule add fwmark $FWMARK table "$iface_index" priority $RULE_PRIORITY 2>/dev/null
     $ip -6 rule add fwmark $FWMARK table "$iface_index" priority $RULE_PRIORITY 2>/dev/null
     log "applied fwmark $FWMARK -> table $iface_index ($iface)"
+    sync_upstream_subnets "$iface"
     return 0
+}
+
+# Extracts on-link prefixes of the upstream interface (e.g. carrier/Wi-Fi
+# intranet subnets) and bypasses them via the XRAY_UPSTREAM chain + prefs
+# 5026/5031. Cached in $RUN_DIR so unchanged events do no netfilter work.
+upstream_onlink_prefixes() {
+    local fam="$1" iface="$2"
+    [ -n "$iface" ] || return 0
+    if [ "$fam" = "4" ]; then
+        $ip -o -4 route show dev "$iface" proto kernel scope link 2>/dev/null | awk '
+            $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ && $1 !~ /^127\./ && $1 !~ /^0\./ { print $1 }
+        ' | sort -u
+    else
+        # Global unicast only (2000::/3): skip link-local fe80:: and ULA decoy fc00::/7
+        $ip -o -6 route show dev "$iface" proto kernel 2>/dev/null | awk '
+            $1 ~ /^[23][0-9a-fA-F]*:[0-9a-fA-F:]+\/[0-9]+$/ { print $1 }
+        ' | sort -u
+    fi
+}
+
+sync_upstream_subnets() {
+    local iface="$1"
+    [ -n "$iface" ] || return 0
+    local v6_on tether_on p4 p6 old4 old6 cidr
+    v6_on=$(setting_is_true enableIPv6 && echo true || echo false)
+    tether_on=$(setting_is_true allowTether && echo true || echo false)
+
+    p4=$(upstream_onlink_prefixes 4 "$iface")
+    old4=$(cat "$UPSTREAM_PREFIX_V4_FILE" 2>/dev/null || true)
+    if [ "$p4" != "$old4" ]; then
+        $iptables -t mangle -N XRAY_UPSTREAM 2>/dev/null
+        $iptables -t mangle -F XRAY_UPSTREAM 2>/dev/null
+        while $ip rule del pref 5026 2>/dev/null; do :; done
+        while $ip rule del pref 5031 2>/dev/null; do :; done
+        for cidr in $p4; do
+            $iptables -t mangle -A XRAY_UPSTREAM -d "$cidr" -j ACCEPT
+            $ip rule add to "$cidr" lookup main pref 5026 2>/dev/null
+            if [ "$tether_on" = true ]; then
+                $ip rule add from "$cidr" lookup 100 pref 5031 2>/dev/null
+            fi
+            log "upstream bypass: $cidr ($iface)"
+        done
+        printf '%s' "$p4" > "$UPSTREAM_PREFIX_V4_FILE"
+    fi
+
+    if [ "$v6_on" = true ]; then
+        p6=$(upstream_onlink_prefixes 6 "$iface")
+        old6=$(cat "$UPSTREAM_PREFIX_V6_FILE" 2>/dev/null || true)
+        if [ "$p6" != "$old6" ]; then
+            $ip6tables -t mangle -N XRAY_UPSTREAM 2>/dev/null
+            $ip6tables -t mangle -F XRAY_UPSTREAM 2>/dev/null
+            while $ip -6 rule del pref 5026 2>/dev/null; do :; done
+            while $ip -6 rule del pref 5031 2>/dev/null; do :; done
+            for cidr in $p6; do
+                $ip6tables -t mangle -A XRAY_UPSTREAM -d "$cidr" -j ACCEPT
+                $ip -6 rule add to "$cidr" lookup main pref 5026 2>/dev/null
+                if [ "$tether_on" = true ]; then
+                    $ip -6 rule add from "$cidr" lookup 100 pref 5031 2>/dev/null
+                fi
+                log "upstream bypass: $cidr ($iface)"
+            done
+            printf '%s' "$p6" > "$UPSTREAM_PREFIX_V6_FILE"
+        fi
+    fi
 }
 
 # Upstream interface = where Xray's own egress (fwmark $FWMARK) is pinned.
@@ -2074,6 +2142,8 @@ apply_routing_rules() {
     for cidr in $LAN_SKIP_V4; do
         $iptables -t mangle -A XRAY_MARK -d "$cidr" -j RETURN
     done
+    $iptables -t mangle -N XRAY_UPSTREAM 2>/dev/null
+    $iptables -t mangle -A XRAY_MARK -j XRAY_UPSTREAM
 
     # Exclude UIDs from the proxy entirely, regardless of networkMode below.
     for uid in $XRAY_UID_EXCLUDE_LIST; do
@@ -2201,6 +2271,8 @@ apply_routing_rules() {
         for cidr in $LAN_SKIP_V6; do
             $ip6tables -t mangle -A XRAY_MARK -d "$cidr" -j RETURN
         done
+        $ip6tables -t mangle -N XRAY_UPSTREAM 2>/dev/null
+        $ip6tables -t mangle -A XRAY_MARK -j XRAY_UPSTREAM
 
         # Exclude UIDs from the proxy entirely, regardless of networkMode below.
         for uid in $XRAY_UID_EXCLUDE_LIST; do
@@ -2277,6 +2349,10 @@ apply_routing_rules() {
         $ip6tables -t mangle -A XRAY_MARK -j XRAY_EXCLUDE_APP
         # Allow core proxy socket bypass if fwmark is already present
         $ip6tables -t mangle -A XRAY_MARK -m mark --mark $FWMARK -j RETURN
+        # Exclude UIDs (e.g. uid 1001 radio) so IPv6-only IMS/VoLTE/SMS bearers keep working.
+        for uid in $XRAY_UID_EXCLUDE_LIST; do
+            $ip6tables -t mangle -A XRAY_MARK -m owner --uid-owner "$uid" -j RETURN
+        done
         if [ "$network_mode" = "1" ]; then
             $ip6tables -t mangle -A XRAY_MARK -o rmnet+ -j RETURN
             $ip6tables -t mangle -A XRAY_MARK -o ccmni+ -j RETURN
@@ -2362,6 +2438,8 @@ clear_routing_rules() {
     $iptables -t mangle -D OUTPUT -j XRAY_MARK
     $iptables -t mangle -F XRAY_MARK
     $iptables -t mangle -X XRAY_MARK
+    $iptables -t mangle -F XRAY_UPSTREAM 2>/dev/null
+    $iptables -t mangle -X XRAY_UPSTREAM 2>/dev/null
     $ip rule del fwmark 1 table 100 priority 1010
     $iptables -D OUTPUT -p tcp --dport $TUN_PORT -d $TUN_ADDR -m owner --uid-owner 9999-2147483647 -j REJECT --reject-with tcp-reset
     $iptables -D OUTPUT -p tcp --dport $PLAIN_POOL_PORT -d $PLAIN_POOL_NET -m owner --uid-owner 9999-2147483647 -j REJECT --reject-with tcp-reset
@@ -2375,7 +2453,9 @@ clear_routing_rules() {
     # apply_routing_rules), so a single "del" only removes one of them —
     # loop-delete the same way remove_mark_rule() does for the fwmark rule.
     while $ip rule del pref 5025 2>/dev/null; do :; done
+    while $ip rule del pref 5026 2>/dev/null; do :; done
     while $ip rule del pref 5030 2>/dev/null; do :; done
+    while $ip rule del pref 5031 2>/dev/null; do :; done
     $ip rule del pref 6000
 
     # Remove FORWARD ACCEPT rules for both address families (see forward() above)
@@ -2401,12 +2481,17 @@ clear_routing_rules() {
     $ip6tables -t mangle -D OUTPUT -j XRAY_MARK
     $ip6tables -t mangle -F XRAY_MARK
     $ip6tables -t mangle -X XRAY_MARK
+    $ip6tables -t mangle -F XRAY_UPSTREAM 2>/dev/null
+    $ip6tables -t mangle -X XRAY_UPSTREAM 2>/dev/null
     $ip -6 rule del priority 1010
     # LAN bypass rules added in apply_routing_rules (only present when IPv6
     # was enabled that run, but harmless no-ops otherwise since these fail
     # silently when there's nothing to delete).
     while $ip -6 rule del pref 5025 2>/dev/null; do :; done
+    while $ip -6 rule del pref 5026 2>/dev/null; do :; done
     while $ip -6 rule del pref 5030 2>/dev/null; do :; done
+    while $ip -6 rule del pref 5031 2>/dev/null; do :; done
+    rm -f "$UPSTREAM_PREFIX_V4_FILE" "$UPSTREAM_PREFIX_V6_FILE"
 
     # Delete hotspot rules
 
@@ -2444,8 +2529,11 @@ clear_routing_rules() {
 # xray's tun-in inbound reads that fd directly; the interface is
 # non-persistent so it lives and dies with this process.
 launch_xray() {
-    "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$ENGINE_CFG" \
-        </dev/null >"$XRAY_LOG" 2>&1 &
+    # Keep FakeDNS domain<->IP maps across Xray restarts (lives in tmpfs $RUN_DIR,
+    # so it clears automatically on reboot).
+    touch "$FAKEDNS_MAPS_FILE" 2>/dev/null && chmod 600 "$FAKEDNS_MAPS_FILE" 2>/dev/null
+    MV_FAKEDNS_MAPS_FD=9 "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$ENGINE_CFG" \
+        </dev/null >"$XRAY_LOG" 2>&1 9<>"$FAKEDNS_MAPS_FILE" &
     XRAY_PID=$!
     echo "$XRAY_PID" > "$PIDFILE"
     engine_target_string > "$ENGINE_TARGET_FILE"

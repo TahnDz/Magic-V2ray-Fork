@@ -4,11 +4,36 @@
 //   interleave       - alternate address families every N addresses
 //   maxConcurrentTry - max simultaneous connection attempts
 //   tryDelayMs       - delay before starting the next attempt
+// Normalize vless/vmess/trojan outbound settings: Xray-core 26.x uses flat
+// settings; older saved configs still carry settings.vnext[0] / settings.servers[0].
+function _flatOutboundSettings(outbound) {
+    const s = (outbound && outbound.settings) || {};
+    if (Array.isArray(s.vnext) && s.vnext[0]) {
+        const v = s.vnext[0], u = (v.users && v.users[0]) || {};
+        return Object.assign({ address: v.address, port: v.port }, u);
+    }
+    if (Array.isArray(s.servers) && s.servers[0]) {
+        return Object.assign({}, s.servers[0]);
+    }
+    return s;
+}
+
 const FREEDOM_HAPPY_EYEBALLS = {
     interleave: 2,
     maxConcurrentTry: 4,
     tryDelayMs: 250
 };
+
+// The sockopt of the `direct` freedom outbound (with mark: 255 so service.sh
+// keeps Xray's own sockets out of the tun redirect). Every proxy outbound that
+// dials the network itself uses the same sockopt instead of dialerProxy: "direct".
+function directSockopt() {
+    return {
+        mark: 255,
+        "domainStrategy": "UseIP",
+        "happyEyeballs": { ...FREEDOM_HAPPY_EYEBALLS }
+    };
+}
 
 // Preset DNS "hosts" overrides for well-known DoH/DoT resolver hostnames and
 // the googleapis.cn mainland mirror. Xray resolves these itself before
@@ -335,6 +360,64 @@ const DEFAULT_FOREIGN_DNS = LEGACY_DNS.join(", ");
 // DNS servers modal). Same pair the domestic server was hardcoded to before.
 const DEFAULT_DIRECT_DNS_DOMAINS = "geosite:cn, geosite:private";
 
+// Built-in DNS server sets (settings.dnsPreset). A set replaces the DNS lists
+// only while the config is generated: the user's own lists stay saved for "custom".
+const DNS_PRESETS = Object.freeze({
+    global: Object.freeze({
+        directDns: "",
+        directDnsDomains: "",
+        foreignDns: DEFAULT_FOREIGN_DNS
+    }),
+    chinese: Object.freeze({
+        directDns: "quic+local://223.5.5.5",
+        directDnsDomains: DEFAULT_DIRECT_DNS_DOMAINS,
+        foreignDns: DEFAULT_FOREIGN_DNS
+    }),
+    russian: Object.freeze({
+        // Yandex DNS (basic). Sent "direct" by _buildDnsUpstreamRoutingRules().
+        directDns: "https://common.dot.dns.yandex.net/dns-query",
+        directDnsDomains: "geosite:category-ru, geosite:private",
+        foreignDns: DEFAULT_FOREIGN_DNS
+    })
+});
+
+// "auto" follows the device time zone: offline, needs no permission, and is not changed by the proxy exit IP.
+const COUNTRY_TIME_ZONES = Object.freeze({
+    cn: /^Asia\/(Shanghai|Urumqi|Chongqing|Chungking|Harbin|Kashgar)$/,
+    ru: /^(Europe\/(Moscow|Kaliningrad|Samara|Volgograd|Astrakhan|Kirov|Saratov|Ulyanovsk)|Asia\/(Yekaterinburg|Omsk|Novosibirsk|Barnaul|Tomsk|Novokuznetsk|Krasnoyarsk|Irkutsk|Chita|Yakutsk|Khandyga|Vladivostok|Ust-Nera|Magadan|Sakhalin|Srednekolymsk|Kamchatka|Anadyr))$/,
+    ir: /^(Asia\/Tehran|Iran)$/
+});
+
+// "cn" | "ru" | "ir" | "" (anywhere else).
+function detectCountry(timeZone) {
+    let tz = timeZone;
+    if (tz === undefined) {
+        try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) { tz = ""; }
+    }
+    return Object.keys(COUNTRY_TIME_ZONES).find(c => COUNTRY_TIME_ZONES[c].test(tz || "")) || "";
+}
+
+// The built-in DNS set "auto" stands for. Iran has no standalone DoH set here and uses Global.
+function resolveDnsPresetName(name, timeZone) {
+    if (name !== "auto") return name;
+    return { cn: "chinese", ru: "russian" }[detectCountry(timeZone)] || "global";
+}
+
+// The settings with the selected set's lists filled in, as a copy.
+function applyDnsPreset(settings) {
+    const name = settings && resolveDnsPresetName(settings.dnsPreset);
+    const preset = name && Object.prototype.hasOwnProperty.call(DNS_PRESETS, name) ? DNS_PRESETS[name] : null;
+    return preset ? Object.assign({}, settings, preset) : settings;
+}
+
+// Direct DNS domain lists whose answers must also be in the matching geoip.
+const DNS_DOMAIN_EXPECT_IPS = Object.freeze({
+    "geosite:cn": "geoip:cn",
+    "geosite:category-ru": "geoip:ru",
+    "geosite:category-ir": "geoip:ir",
+    "geosite:private": "geoip:private"
+});
+
 // Splits a comma-separated DNS list (as typed in a text field) into a clean
 // array: trims each entry and drops empty ones.
 function splitDnsList(str) {
@@ -472,10 +555,9 @@ let _plainVlessDefer = 0;
 
 function _isPlainVlessOutbound(o) {
     if (!o || o.protocol !== 'vless') return false;
-    const vn = o.settings && o.settings.vnext && o.settings.vnext[0];
-    const user = vn && vn.users && vn.users[0];
-    if (!user) return false;
-    if (user.encryption && user.encryption !== 'none') return false;
+    const flat = _flatOutboundSettings(o);
+    if (!flat.id) return false;
+    if (flat.encryption && flat.encryption !== 'none') return false;
     const ss = o.streamSettings || {};
     if ((ss.security || 'none') !== 'none') return false;
     return PLAIN_TCP_NETWORKS.includes(ss.network || 'tcp');
@@ -595,9 +677,9 @@ function applyPlainVlessLoopback(cfg, block) {
 
     for (const o of cfg.outbounds) {
         if (!_isPlainVlessOutbound(o)) continue;
-        const vn = o.settings.vnext[0];
-        const host = unwrapIPv6(vn.address);
-        const port = +vn.port || 80;
+        const target = (o.settings && o.settings.vnext && o.settings.vnext[0]) || o.settings;
+        const host = unwrapIPv6(target.address);
+        const port = +target.port || 80;
         if (_isLoopbackHost(host)) continue;
 
         const ss = o.streamSettings = o.streamSettings || {};
@@ -638,11 +720,11 @@ function applyPlainVlessLoopback(cfg, block) {
         }
 
         _pinPlainTransportHost(ss, host, port);
-        vn.address = addr;
-        vn.port = PLAIN_POOL_PORT;
-        // The outbound now only talks to loopback, so it always dials via
-        // "direct"; fragment targets the TLS hello and means nothing here.
-        const sock = Object.assign({}, orig, { dialerProxy: 'direct' });
+        target.address = addr;
+        target.port = PLAIN_POOL_PORT;
+        // The outbound now only talks to loopback, so drop any upstream dialerProxy.
+        const sock = Object.assign({}, orig);
+        delete sock.dialerProxy;
         delete sock.fragment;
         ss.sockopt = sock;
     }
@@ -666,10 +748,32 @@ function relocatePlainVlessPool(cfg, block) {
         if (i && typeof i.tag === 'string' && i.tag.indexOf(PLAIN_TUN_TAG_PREFIX) === 0) i.listen = mv(i.listen);
     });
     (cfg.outbounds || []).forEach(o => {
-        const vn = o && o.protocol === 'vless' && o.settings && o.settings.vnext && o.settings.vnext[0];
-        if (vn) vn.address = mv(vn.address);
+        if (!o || o.protocol !== 'vless' || !o.settings) return;
+        const target = (o.settings.vnext && o.settings.vnext[0]) || o.settings;
+        if (target && typeof target.address === 'string') target.address = mv(target.address);
     });
     return cfg;
+}
+
+// Points a chain hop at the hop in front of it (`prevTag`), or, for the outermost hop
+// (prevTag null), makes it dial the network itself with directSockopt().
+function _setChainDialer(o, prevTag) {
+    const so = o.streamSettings.sockopt;
+    if (prevTag === null) {
+        delete so.dialerProxy;
+        Object.assign(so, directSockopt());
+    } else {
+        delete so.domainStrategy;
+        delete so.happyEyeballs;
+        so.mark = 255;
+        so.dialerProxy = prevTag;
+        // a hop dialed through another one has no bare TCP socket for decoy222
+        const tls = o.streamSettings.tlsSettings;
+        if (tls && _autoSpoofed.has(tls)) {
+            delete tls.spoof;
+            delete tls.spoofMethod;
+        }
+    }
 }
 
 /**
@@ -710,7 +814,12 @@ function convert_chain_hops_to_xray_json(hops, optional_settings) {
             if (/^chain:\/\//i.test(uri)) {
                 return JSON.stringify({ error: "Hop " + (i + 1) + ": a proxy chain cannot be used as a hop" }, null, 2);
             }
-            const str = convert_uri_to_xray_json(uri, optional_settings);
+            // Only the outermost hop dials a bare TCP socket where decoy222 can run;
+            // disable auto_spoof_sni on inner hops before generating their JSON.
+            const hopSettings = (i === 0 || !optional_settings)
+                ? optional_settings
+                : Object.assign({}, optional_settings, { auto_spoof_sni: false });
+            const str = convert_uri_to_xray_json(uri, hopSettings);
             let cfg;
             try { cfg = JSON.parse(str); } catch (e) { return str; }
             if (cfg.error) return str;
@@ -731,9 +840,7 @@ function convert_chain_hops_to_xray_json(hops, optional_settings) {
         o.tag = (i === last) ? "proxy" : "proxy-hop" + (i + 1);
         o.streamSettings = o.streamSettings || {};
         o.streamSettings.sockopt = o.streamSettings.sockopt || {};
-        o.streamSettings.sockopt.mark = 255;
-        // Hop 1 dials the internet directly; hop k dials through hop k-1.
-        o.streamSettings.sockopt.dialerProxy = (i === 0) ? "direct" : outs[i - 1].tag;
+        _setChainDialer(o, i === 0 ? null : outs[i - 1].tag);
     });
 
     // Base the final config on the exit hop's full config (log/dns/inbounds/routing
@@ -767,7 +874,7 @@ function _chainTaggedOutbounds(rawUri, tag, hopTagFn, inner) {
     const chainOuts = cfg.outbounds.slice(0, n).reverse(); // entry ... exit
     chainOuts.forEach((o, i) => {
         o.tag = (i === n - 1) ? tag : hopTagFn(i);
-        o.streamSettings.sockopt.dialerProxy = (i === 0) ? "direct" : chainOuts[i - 1].tag;
+        _setChainDialer(o, i === 0 ? null : chainOuts[i - 1].tag);
     });
     return chainOuts.slice().reverse();
 }
@@ -906,7 +1013,7 @@ function _buildRuleNodeOutbounds(settings) {
 // matters (group "1" must not swallow "11"), and a chain's earlier hops are tagged
 // `pghop-...` so they never join the balancer by accident.
 const POLICY_GROUP_PREFIX = "group:";
-const POLICY_GROUP_TYPES = ["random", "roundRobin", "leastPing", "leastLoad"];
+const POLICY_GROUP_TYPES = ["random", "roundRobin", "leastPing", "leastLoad", "failover"];
 const POLICY_PROBE_URL = "https://www.google.com/generate_204";
 
 // Converts one saved node into 1 outbound (N for an N-hop chain), tagged `tag`.
@@ -934,23 +1041,30 @@ function _nodeUriToTaggedOutbounds(rawUri, tag, hopTag, inner) {
 // Returns { outbounds, balancers, balancerTagById, observatory, burstObservatory }.
 function _buildPolicyGroupOutbounds(settings) {
     const result = {
-        outbounds: [], balancers: [], balancerTagById: {},
+        outbounds: [], balancers: [], balancerTagById: {}, rules: [],
         observatory: null, burstObservatory: null
     };
     const groups = settings && settings.policyGroupsResolved;
     if (!Array.isArray(groups) || groups.length === 0) return result;
 
     const inner = Object.assign({}, settings, { routingRules: [], routeNodeUris: null, policyGroupsResolved: null });
-    const pingSubjects = [];
-    const loadSubjects = [];
+    // Xray has a single observer feature: every group shares one.
+    const subjects = [];
+    let hasLoad = false;
+    let hasFailover = false;
 
     groups.forEach(g => {
         if (!g || !/^[A-Za-z0-9_-]+$/.test(String(g.id || '')) || !Array.isArray(g.uris)) return;
         const prefix = `pg-${g.id}-`;
+        const failover = g.type === "failover";
+        const memberTags = [];
         let count = 0;
         g.uris.forEach(uri => {
-            const outs = _nodeUriToTaggedOutbounds(uri, `${prefix}${count}`, `pghop-${g.id}-${count}`, inner);
+            // failover selects one member per balancer; the trailing dash stops "-1" matching "-10"
+            const memberTag = `${prefix}${count}` + (failover ? "-" : "");
+            const outs = _nodeUriToTaggedOutbounds(uri, memberTag, `pghop-${g.id}-${count}`, inner);
             if (!outs) return;
+            memberTags.push(memberTag);
             result.outbounds.push(...outs);
             count++;
         });
@@ -958,39 +1072,59 @@ function _buildPolicyGroupOutbounds(settings) {
 
         const type = POLICY_GROUP_TYPES.includes(g.type) ? g.type : "random";
         const tag = `pgb-${g.id}`;
-        result.balancers.push({
-            tag: tag,
-            selector: [prefix],
-            // If every member is observed dead, fall back to the main node
-            // rather than dropping traffic.
-            fallbackTag: "proxy",
-            strategy: { type: type }
-        });
         result.balancerTagById[g.id] = tag;
-        if (type === "leastPing") pingSubjects.push(prefix);
-        if (type === "leastLoad") loadSubjects.push(prefix);
+        subjects.push(prefix);
+        if (type === "leastLoad") hasLoad = true;
+
+        if (!failover) {
+            result.balancers.push({
+                tag: tag,
+                selector: [prefix],
+                // If every member is observed dead, fall back to the main node
+                // rather than dropping traffic.
+                fallbackTag: "proxy",
+                strategy: { type: type }
+            });
+            return;
+        }
+
+        // failover: one balancer per member. A dead member falls back to a
+        // loopback outbound that re-enters routing and hits the next balancer.
+        hasFailover = true;
+        memberTags.forEach((memberTag, i) => {
+            const last = i === memberTags.length - 1;
+            const hop = `pgl-${g.id}-${i + 1}`;
+            result.balancers.push({
+                tag: i === 0 ? tag : `${tag}-f${i}`,
+                selector: [memberTag],
+                fallbackTag: last ? "proxy" : hop,
+                strategy: { type: "random" }
+            });
+            if (last) return;
+            result.outbounds.push({ protocol: "loopback", tag: hop, settings: { inboundTag: `${hop}-in` } });
+            result.rules.push({ type: "field", inboundTag: [`${hop}-in`], balancerTag: `${tag}-f${i + 1}` });
+        });
     });
 
-    // leastPing needs `observatory`, leastLoad needs `burstObservatory`.
-    // Xray accepts one of each, so every group of that type shares it.
-    if (pingSubjects.length) {
-        result.observatory = {
-            subjectSelector: pingSubjects,
-            probeUrl: POLICY_PROBE_URL,
-            probeInterval: "1m",
-            enableConcurrency: true
-        };
-    }
-    if (loadSubjects.length) {
+    if (!subjects.length) return result;
+    // random / roundRobin also need an observer because they have a fallbackTag.
+    if (hasLoad) {
         result.burstObservatory = {
-            subjectSelector: loadSubjects,
+            subjectSelector: subjects,
             pingConfig: {
                 destination: POLICY_PROBE_URL,
                 connectivity: "",
-                interval: "5m",
-                sampling: 10,
+                interval: hasFailover ? "10s" : "5m",
+                sampling: hasFailover ? 3 : 10,
                 timeout: "5s"
             }
+        };
+    } else {
+        result.observatory = {
+            subjectSelector: subjects,
+            probeUrl: POLICY_PROBE_URL,
+            probeInterval: hasFailover ? "10s" : "1m",
+            enableConcurrency: true
         };
     }
     return result;
@@ -1017,9 +1151,8 @@ function _buildXdriveSettings(p) {
 const MUX_PROTOCOLS = ["vmess", "vless", "trojan", "shadowsocks"];
 function _outboundSupportsMux(o) {
     if (!o || !MUX_PROTOCOLS.includes(o.protocol)) return false;
-    const vn = o.settings && o.settings.vnext && o.settings.vnext[0];
-    const user = vn && vn.users && vn.users[0];
-    return !(user && typeof user.flow === 'string' && /vision/i.test(user.flow));
+    const flat = _flatOutboundSettings(o);
+    return !(typeof flat.flow === 'string' && /vision/i.test(flat.flow));
 }
 
 // Hysteria2 bandwidth hint -> Xray quicParams.brutalUp/brutalDown string.
@@ -1097,6 +1230,96 @@ function _mergeFinalMask(streamSettings, userMask) {
     });
 
     if (Object.keys(merged).length > 0) streamSettings.finalmask = merged;
+}
+
+// SNI spoofing (tlsSettings / realitySettings): spoof, spoofMethod, spoofCount,
+// spoofTTL. spoofTTL only exists for "low-ttl" and "decoy222" (xray-core rejects
+// it for the others), and is left out when empty so the core default applies
+// (low-ttl & decoy222: measured automatically).
+function _spoofTtlValue(method, ttl) {
+    if (method !== "low-ttl" && method !== "decoy222") return 0;
+    const n = parseInt(ttl, 10);
+    return n >= 1 && n <= 255 ? n : 0;
+}
+
+function _spoofFields(domain, method, count, ttl) {
+    if (!domain) return {};
+    const t = _spoofTtlValue(method, ttl);
+    return {
+        spoof: domain,
+        spoofMethod: method || "wrong-sequence",
+        spoofCount: parseInt(count, 10) > 0 ? parseInt(count, 10) : 1,
+        ...(t ? { spoofTTL: t } : {})
+    };
+}
+
+// The same values as link params / vmess JSON keys.
+function _copySpoofToQuery(q, settings) {
+    if (!settings.spoof) return;
+    q.spoof = settings.spoof;
+    if (settings.spoofMethod) q.spoofMethod = settings.spoofMethod;
+    if (settings.spoofCount) q.spoofCount = String(settings.spoofCount);
+    const t = _spoofTtlValue(settings.spoofMethod, settings.spoofTTL);
+    if (t) q.spoofTTL = String(t);
+}
+
+// Auto Spoof SNI: when a TLS node connects to a domain that differs from its SNI
+// (e.g. address www.speedtest.net, SNI your own host), that domain becomes the
+// decoy222 SNI. Nodes with their own spoof, or that decoy222 can't run on, are left alone.
+const _autoSpoofed = new WeakSet();
+function _addAutoSpoof(outbound) {
+    const ss = outbound.streamSettings;
+    const tls = ss && ss.security === "tls" && ss.tlsSettings;
+    if (!tls || tls.spoof) return;
+    // decoy222 needs a plain TCP connection
+    if (/^(kcp|mkcp|quic|hysteria)$/.test(ss.network || "") || outbound.protocol === "masque") return;
+    if ([].concat(tls.alpn || []).join(",") === "h3") return;
+    if (ss.finalmask && ss.finalmask.tcp && ss.finalmask.tcp.length) return;
+    if (ss.sockopt && ss.sockopt.dialerProxy && ss.sockopt.dialerProxy !== "direct") return;
+
+    const flat = _flatOutboundSettings(outbound);
+    const name = String(flat.address || "").trim().replace(/\.$/, "").toLowerCase();
+    // a domain, not an IP address
+    if (!/^([a-z0-9_-]+\.)+[a-z][a-z0-9-]*$/.test(name)) return;
+    if (name === String(tls.serverName || "").toLowerCase() || !tls.serverName) return;
+
+    tls.spoof = name;
+    tls.spoofMethod = "decoy222";
+    _autoSpoofed.add(tls);
+}
+
+// "50-100, 10" -> ["50-100", "10"]; entries that are not a number or a range are dropped.
+function _fragmentRanges(value, fallback) {
+    const list = String(value || "").split(",").map(v => v.trim()).filter(v => /^\d+(-\d+)?$/.test(v));
+    return list.length ? list : [fallback];
+}
+
+// The global Fragment setting as a finalmask TCP layer (xray-core no longer reads
+// sockopt.fragment). Appended last, so it is the outermost layer, next to the wire.
+function _addFragmentMask(streamSettings, settings) {
+    const tcp = (streamSettings.finalmask && streamSettings.finalmask.tcp) || [];
+    // the node's own fragment mask wins
+    if (tcp.some(m => m && m.type === "fragment")) return;
+    // decoy222 writes on the bare TCP connection itself; the other spoof methods
+    // send their fake apart from it, so only the real data gets fragmented
+    const sec = streamSettings.tlsSettings || streamSettings.realitySettings || {};
+    if (sec.spoof && sec.spoofMethod === "decoy222") return;
+
+    const lengths = _fragmentRanges(settings.fragment_length, "50-100");
+    // xray-core refuses to start when the last length can be 0
+    if (parseInt(lengths[lengths.length - 1], 10) === 0) lengths.push("50-100");
+    const maxSplit = String(settings.fragment_maxsplit || "").trim();
+    _mergeFinalMask(streamSettings, {
+        tcp: [{
+            type: "fragment",
+            settings: {
+                packets: settings.fragment_packets || "tlshello",
+                lengths,
+                delays: _fragmentRanges(settings.fragment_interval, "10-20"),
+                ...(/^\d+(-\d+)?$/.test(maxSplit) ? { maxSplit } : {})
+            }
+        }]
+    });
 }
 
 // dns.queryStrategy. Honors the explicit value; settings saved by older
@@ -1208,6 +1431,9 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         fragment_packets: "tlshello",
         fragment_length: "50-100",
         fragment_interval: "10-20",
+        fragment_maxsplit: "",
+        auto_spoof_sni: false,
+        tcpFastOpen: false,
         mtu: 1350,
         dnsViaProxy: true,
         hijackDns: false,
@@ -1244,11 +1470,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 tag: "proxy",
                 protocol: "freedom",
                 streamSettings: {
-                    sockopt: {
-                        mark: 255,
-                        "domainStrategy": "UseIP",
-                        "happyEyeballs": { ...FREEDOM_HAPPY_EYEBALLS }
-                    }
+                    sockopt: directSockopt()
                 }
             };
         } else if (uri.startsWith('vmess://')) {
@@ -1262,20 +1484,17 @@ function convert_uri_to_xray_json(uri, optional_settings) {
             outbound = {
                 tag: "proxy",
                 protocol: "vmess",
+                // Flat settings (Xray-core 26.x removed "vnext"/"users").
                 settings: {
-                    vnext: [{
-                        address: c.add,
-                        port: +c.port,
-                        users: [{ 
-                            id: c.id, 
-                            alterId: +c.aid || 0 
-                        }]
-                    }]
+                    address: c.add,
+                    port: +c.port,
+                    id: c.id,
+                    alterId: +c.aid || 0
                 },
                 streamSettings: {
                     network: c.net || "tcp",
                     security: c.tls || "none",
-                    sockopt: { mark: 255, "dialerProxy": "direct" }
+                    sockopt: directSockopt()
                 }
             };
 
@@ -1284,6 +1503,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     serverName: c.sni || "",
                     alpn: c.alpn ? c.alpn.split(',') : undefined,
                     // "allowInsecure" was removed by Xray-core; never emit it into config.json.
+                    ..._spoofFields(c.spoof, c.spoofMethod, c.spoofCount, c.spoofTTL),
                     ...(c.ech ? { echConfigList: c.ech } : {}),
                     ...(c.vcn ? { verifyPeerCertByName: c.vcn } : {})
                 };
@@ -1362,17 +1582,18 @@ function convert_uri_to_xray_json(uri, optional_settings) {
             outbound = {
                 tag: "proxy",
                 protocol: proto,
-                settings: proto === 'trojan' 
-                    ? { servers: [{ address: host, port, password: user }] }
+                // Flat settings (Xray-core 26.x removed "vnext"/"servers" for these).
+                settings: proto === 'trojan'
+                    ? { address: host, port, password: user }
                     // VLESS Encryption (post-quantum, XTLS/Xray-core#5067): the
                     // outbound-side counterpart of the inbound `decryption`
                     // field. Empty/absent means the feature is off — same as
                     // the previous hardcoded "none".
-                    : { vnext: [{ address: host, port, users: [{ id: user, encryption: p.get('encryption') || "none", flow: p.get('flow') || undefined }] }] },
+                    : { address: host, port, id: user, encryption: p.get('encryption') || "none", flow: p.get('flow') || undefined },
                 streamSettings: { 
                     network: net, 
                     security: sec,
-                    sockopt: { mark: 255, "dialerProxy": "direct" }
+                    sockopt: directSockopt()
                 }
             };
 
@@ -1384,6 +1605,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                         publicKey: p.get('pbk') || "",
                         shortId: p.get('sid') || "",
                         spiderX: p.get('spx') || "",
+                        ..._spoofFields(p.get('spoof'), p.get('spoofMethod'), p.get('spoofCount'), p.get('spoofTTL')),
                         ...(p.get('pqv') ? { mldsa65Verify: p.get('pqv') } : {})
                     };
                 } else {
@@ -1392,6 +1614,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                         alpn: p.get('alpn') ? p.get('alpn').split(',') : undefined,
                         fingerprint: p.get('fp') || undefined,
                         // "allowInsecure" was removed by Xray-core; never emit it into config.json.
+                        ..._spoofFields(p.get('spoof'), p.get('spoofMethod'), p.get('spoofCount'), p.get('spoofTTL')),
                         ...(p.get('ech') ? { echConfigList: p.get('ech') } : {}),
                         ...(p.get('vcn') ? { verifyPeerCertByName: p.get('vcn') } : {})
                     };
@@ -1536,7 +1759,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 },
                 streamSettings: {
                     network: "tcp",
-                    sockopt: { mark: 255, "dialerProxy": "direct" }
+                    sockopt: directSockopt()
                 }
             };
 
@@ -1562,6 +1785,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                                 publicKey: ssParams.get('pbk') || "",
                                 shortId: ssParams.get('sid') || "",
                                 spiderX: ssParams.get('spx') || "",
+                                ..._spoofFields(ssParams.get('spoof'), ssParams.get('spoofMethod'), ssParams.get('spoofCount'), ssParams.get('spoofTTL')),
                                 ...(ssParams.get('pqv') ? { mldsa65Verify: ssParams.get('pqv') } : {})
                             };
                         } else {
@@ -1570,6 +1794,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                                 alpn: ssParams.get('alpn') ? ssParams.get('alpn').split(',') : undefined,
                                 fingerprint: ssParams.get('fp') || undefined,
                                 // "allowInsecure" was removed by Xray-core; never emit it into config.json.
+                                ..._spoofFields(ssParams.get('spoof'), ssParams.get('spoofMethod'), ssParams.get('spoofCount'), ssParams.get('spoofTTL')),
                                 ...(ssParams.get('ech') ? { echConfigList: ssParams.get('ech') } : {}),
                                 ...(ssParams.get('vcn') ? { verifyPeerCertByName: ssParams.get('vcn') } : {})
                             };
@@ -1702,7 +1927,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     address: p.get('address') ? p.get('address').split(',') : ["10.0.0.2/32"]
                 },
                 streamSettings: {
-                    sockopt: { mark: 255, "dialerProxy": "direct" }
+                    sockopt: directSockopt()
                 }
             };
             if (p.get('reserved')) {
@@ -1765,7 +1990,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     security: "tls",
                     tlsSettings: hyTlsSettings,
                     hysteriaSettings: hySettings,
-                    sockopt: { mark: 255, "dialerProxy": "direct" }
+                    sockopt: directSockopt()
                 }
             };
 
@@ -1885,7 +2110,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     security: "tls",
                     tlsSettings: mqTls,
                     masqueSettings,
-                    sockopt: { mark: 255, "dialerProxy": "direct" }
+                    sockopt: directSockopt()
                 }
             };
         }
@@ -1909,7 +2134,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 },
                 streamSettings: {
                     network: "tcp",
-                    sockopt: { mark: 255, "dialerProxy": "direct" }
+                    sockopt: directSockopt()
                 }
             };
         }
@@ -1932,7 +2157,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 streamSettings: {
                     network: "tcp",
                     security: u.protocol === 'https:' ? "tls" : "none",
-                    sockopt: { mark: 255, "dialerProxy": "direct" }
+                    sockopt: directSockopt()
                 }
             };
             if (u.protocol === 'https:') {
@@ -1976,12 +2201,19 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         };
     }
 
+    // before Fragment and TCP Fast Open, which step aside for decoy222
+    if (settings.auto_spoof_sni && !isDirectOnly) {
+        _addAutoSpoof(outbound);
+    }
+
     if (settings.fragment && !isDirectOnly) {
-        outbound.streamSettings.sockopt.fragment = {
-            packets: settings.fragment_packets || "tlshello",
-            length: settings.fragment_length || "50-100",
-            interval: settings.fragment_interval || "10-20"
-        };
+        _addFragmentMask(outbound.streamSettings, settings);
+    }
+
+    // TCP Fast Open: streamSettings.sockopt.tcpFastOpen = true on every proxy outbound (not on `direct`)
+    const tlsOpts = outbound.streamSettings && outbound.streamSettings.tlsSettings;
+    if (settings.tcpFastOpen && !isDirectOnly && !(tlsOpts && tlsOpts.spoofMethod === "decoy222")) {
+        outbound.streamSettings.sockopt.tcpFastOpen = true;
     }
 
     const dnsOutboundTag = settings.dnsViaProxy ? "proxy" : "direct";
@@ -2017,9 +2249,11 @@ function convert_uri_to_xray_json(uri, optional_settings) {
     // addresses; "fakedns" lets the sniffer map such an IP back to the domain
     // it was allocated for, so routing rules and the proxy see the real name.
     // Only added when the FakeDNS pool exists (Xray refuses it otherwise).
-    const sniffDestOverride = useFakeIp
-        ? ["http", "tls", "quic", "fakedns"]
-        : ["http", "tls", "quic"];
+    // With sniffing switched off, Fake DNS still needs the sniffer: keep it on for "fakedns" only.
+    const sniffEnabled = !!(settings.sniffing || useFakeIp);
+    const sniffDestOverride = !useFakeIp ? ["http", "tls", "quic"]
+        : settings.sniffing ? ["http", "tls", "quic", "fakedns"]
+        : ["fakedns"];
 
     let dnsServers;
 
@@ -2049,9 +2283,9 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         const directDnsList = splitDnsList(settings.directDns);
         const directDomains = splitDnsList(settings.directDnsDomains);
         if (directDnsList.length && directDomains.length) {
-            const geoOnly = directDomains.every(d => d === "geosite:cn" || d === "geosite:private");
+            const geoOnly = directDomains.every(d => Object.prototype.hasOwnProperty.call(DNS_DOMAIN_EXPECT_IPS, d));
             const expectIPs = geoOnly
-                ? directDomains.map(d => d === "geosite:cn" ? "geoip:cn" : "geoip:private")
+                ? directDomains.map(d => DNS_DOMAIN_EXPECT_IPS[d])
                 : null;
             directDnsList.forEach(addr => dnsServers.push({
                 address: addr,
@@ -2125,7 +2359,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     "udp": true
                 },
                 "sniffing": {
-                    "enabled": settings.sniffing,
+                    "enabled": sniffEnabled,
                     "destOverride": sniffDestOverride,
                     "routeOnly": settings.routeOnly
                 }
@@ -2143,7 +2377,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                     "mtu": 8500
                 },
                 "sniffing": {
-                    "enabled": settings.sniffing,
+                    "enabled": sniffEnabled,
                     "destOverride": sniffDestOverride,
                     "routeOnly": settings.routeOnly
                 }
@@ -2151,22 +2385,19 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         ],
         outbounds: [
             outbound, 
-            { 
-                "protocol": "freedom", 
+            {
+                "protocol": "freedom",
                 "tag": "direct",
                 "streamSettings": {
-                    "sockopt": { 
-                        mark: 255,
-                        "domainStrategy": "UseIP",
-                        "happyEyeballs": { ...FREEDOM_HAPPY_EYEBALLS }
-                    }
+                    "sockopt": directSockopt()
                 }
             },
             {
-                "protocol": "blackhole",
+                "protocol": "freedom",
                 "tag": "block",
                 "settings": {
-                    "response": { "type": "http" }
+                    // delay 0 + no log: same behavior as the old blackhole (firewall default delay is 30-90 s)
+                    "firewall": [{ "action": "block", "delay": 0, "logLevel": "none", "reply": { "type": "http" } }]
                 }
             },
             ...(hijackDns ? [{ "protocol": "dns", "tag": "dns-out" }] : []),
@@ -2260,6 +2491,11 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         }
     };
 
+    // Failover hops go first so that no other rule (e.g. port 53) catches the re-dispatched traffic.
+    if (policyGroups.rules && policyGroups.rules.length) {
+        fullConfig.routing.rules.unshift(...policyGroups.rules);
+    }
+
     // Active policy group: every rule that would send traffic to the main
     // `proxy` outbound goes through the group's balancer instead.
     const activeBal = settings.activeGroupId && policyGroups.balancerTagById[settings.activeGroupId];
@@ -2274,6 +2510,14 @@ function convert_uri_to_xray_json(uri, optional_settings) {
 
     if (policyGroups.observatory) fullConfig.observatory = policyGroups.observatory;
     if (policyGroups.burstObservatory) fullConfig.burstObservatory = policyGroups.burstObservatory;
+
+    // Xray picks a kernel TUN for WireGuard whenever it has CAP_NET_ADMIN (root mode). On Android that adds a wg
+    // interface, ip rules and sysctl writes next to the engine's own routing: use the in-process stack instead.
+    fullConfig.outbounds.forEach(o => {
+        if (o.protocol === "wireguard" && o.settings && o.settings.noKernelTun === undefined) {
+            o.settings.noKernelTun = true;
+        }
+    });
 
     if (_plainVlessDefer === 0 && settings.plainVlessTunnel !== false) {
         applyPlainVlessLoopback(fullConfig);
@@ -2347,8 +2591,8 @@ function convert_outbound_to_uri(outbound) {
 
     try {
         if (proto === 'vmess') {
-            const vnext = outbound.settings.vnext[0];
-            const user  = vnext.users[0];
+            const vnext = _flatOutboundSettings(outbound);
+            const user  = vnext;
             const tls   = ss.tlsSettings || {};
             const netSettings = ss[`${net}Settings`] || ss.wsSettings || {};
 
@@ -2369,6 +2613,7 @@ function convert_outbound_to_uri(outbound) {
                 ech:  tls.echConfigList || '',
                 alpn: tls.alpn ? tls.alpn.join(',') : ''
             };
+            _copySpoofToQuery(obj, tls);
 
             if (net === 'ws') {
                 obj.path = (ss.wsSettings || {}).path || '/';
@@ -2410,18 +2655,10 @@ function convert_outbound_to_uri(outbound) {
         }
 
         if (proto === 'vless' || proto === 'trojan') {
-            let user, host, port;
-            if (proto === 'vless') {
-                const vnext = outbound.settings.vnext[0];
-                user = vnext.users[0].id;
-                host = vnext.address;
-                port = vnext.port;
-            } else {
-                const srv = outbound.settings.servers[0];
-                user = srv.password;
-                host = srv.address;
-                port = srv.port;
-            }
+            const flat = _flatOutboundSettings(outbound);
+            const user = proto === 'vless' ? flat.id : flat.password;
+            const host = flat.address;
+            const port = flat.port;
 
             const q = {};
             q.type = net;
@@ -2434,6 +2671,7 @@ function convert_outbound_to_uri(outbound) {
                 if (tls.verifyPeerCertByName) q.vcn = tls.verifyPeerCertByName;
                 if (tls.echConfigList) q.ech = tls.echConfigList;
                 if (tls.alpn?.length) q.alpn = tls.alpn.join(',');
+                _copySpoofToQuery(q, tls);
             } else if (sec === 'reality') {
                 const r = ss.realitySettings || {};
                 if (r.serverName)  q.sni = r.serverName;
@@ -2442,6 +2680,7 @@ function convert_outbound_to_uri(outbound) {
                 if (r.shortId)     q.sid = r.shortId;
                 if (r.spiderX)     q.spx = r.spiderX;
                 if (r.mldsa65Verify) q.pqv = r.mldsa65Verify;
+                _copySpoofToQuery(q, r);
             }
 
             if (net === 'ws') {
@@ -2491,10 +2730,8 @@ function convert_outbound_to_uri(outbound) {
             }
 
             if (proto === 'vless') {
-                const flow = outbound.settings.vnext[0].users[0].flow;
-                if (flow) q.flow = flow;
-                const enc = outbound.settings.vnext[0].users[0].encryption;
-                if (enc && enc !== 'none') q.encryption = enc;
+                if (flat.flow) q.flow = flat.flow;
+                if (flat.encryption && flat.encryption !== 'none') q.encryption = flat.encryption;
             }
 
             const fmStr = _serializeFinalMaskForUri(ss);
@@ -2542,6 +2779,7 @@ function convert_outbound_to_uri(outbound) {
                 if (tls.verifyPeerCertByName) q.vcn = tls.verifyPeerCertByName;
                 if (tls.echConfigList) q.ech = tls.echConfigList;
                 if (tls.alpn?.length) q.alpn = tls.alpn.join(',');
+                _copySpoofToQuery(q, tls);
             } else if (sec === 'reality') {
                 const r = ss.realitySettings || {};
                 if (r.serverName)  q.sni = r.serverName;
@@ -2550,6 +2788,7 @@ function convert_outbound_to_uri(outbound) {
                 if (r.shortId)     q.sid = r.shortId;
                 if (r.spiderX)     q.spx = r.spiderX;
                 if (r.mldsa65Verify) q.pqv = r.mldsa65Verify;
+                _copySpoofToQuery(q, r);
             }
 
             if (net === 'ws') {
