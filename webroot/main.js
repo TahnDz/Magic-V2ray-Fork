@@ -6079,7 +6079,25 @@ function _buildProbeScript(tmpFile, configB64, innerCmd) {
         cleanup() { [ -n "$XPID" ] && kill -9 "$XPID" 2>/dev/null; rm -f ${shQuote(tmpFile)}; }
         trap cleanup EXIT HUP INT TERM
         printf '%s' ${shQuote(configB64)} | base64 -d > ${shQuote(tmpFile)}
-        ${MODDIR}/bin/xray run -c ${shQuote(tmpFile)} >/dev/null 2>&1 &
+        SYSDNS=$(/system/bin/dumpsys connectivity </dev/null 2>/dev/null | awk '
+            /^Active default network: [0-9]+$/ { aid=$4; next }
+            /NetworkAgentInfo\{network\{[0-9]+\}/ { inb=(index($0,"network{" aid "}")>0) }
+            inb && index($0,"DnsAddresses: [") {
+                v=substr($0, index($0,"DnsAddresses: [")+15); sub(/\].*/,"",v); gsub(/[[:space:]\/]/,"",v)
+                n=split(v,a,","); for(i=1;i<=n;i++) if(a[i] ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && a[i] !~ /^127\./) { print a[i]; exit }
+            }' | head -n 1)
+        if [ -n "$SYSDNS" ]; then
+            sed -i "s|\"address\": \"localdns\"|\"address\": \"$SYSDNS\"|g" ${shQuote(tmpFile)} 2>/dev/null || true
+        fi
+        BB=""
+        for b in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox /system/bin/busybox; do
+            [ -x "$b" ] && { BB="$b"; break; }
+        done
+        if [ -n "$BB" ] && "$BB" setuidgid 0:9999 true 2>/dev/null; then
+            "$BB" setuidgid 0:9999 ${MODDIR}/bin/xray run -c ${shQuote(tmpFile)} >/dev/null 2>&1 &
+        else
+            ${MODDIR}/bin/xray run -c ${shQuote(tmpFile)} >/dev/null 2>&1 &
+        fi
         XPID=$!
         sleep 1
         ${innerCmd}

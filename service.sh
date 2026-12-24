@@ -144,6 +144,7 @@ TRIGGER_TIMER_FILE="$RUN_DIR/trigger_timer.pid"
 CONN_DUMP_FILE="$RUN_DIR/connectivity.dump"
 FAKEDNS_MAPS_FILE="$RUN_DIR/fakedns.maps"
 MANUAL_START_FLAG="$RUN_DIR/manual_start"
+RUNTIME_CONFIG_FILE="$RUN_DIR/runtime_config.json"
 UPSTREAM_PREFIX_V4_FILE="$RUN_DIR/upstream_prefixes.v4"
 UPSTREAM_PREFIX_V6_FILE="$RUN_DIR/upstream_prefixes.v6"
 
@@ -2643,16 +2644,111 @@ clear_routing_rules() {
 # XRAY_TUN_FD, then execvp's into xray (same pid — exec doesn't change it).
 # xray's tun-in inbound reads that fd directly; the interface is
 # non-persistent so it lives and dies with this process.
+# Extracts the active network's first IPv4 DNS address from dumpsys connectivity
+# (e.g. Viettel/Vinaphone carrier DNS or Wi-Fi router DNS). Essential on 0-balance
+# cellular SIMs where 1.1.1.1/8.8.8.8 are blocked and only carrier DNS resolves
+# zero-rated proxy domains such as www.speedtest.net.
+active_interface_dns_v4() {
+    local target="$1" dump dns
+    dump=$(connectivity_dump_file)
+    dns=$(awk -v target="$target" '
+        function pick_v4(raw,   n, a, i) {
+            gsub(/[[:space:]\/]/, "", raw)
+            n = split(raw, a, ",")
+            for (i = 1; i <= n; i++) {
+                if (a[i] ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && a[i] !~ /^127\./ && a[i] != "0.0.0.0") {
+                    return a[i]
+                }
+            }
+            return ""
+        }
+        function flush_block() {
+            if (!in_block) return
+            if (blk_dns != "") {
+                if (active_id != "" && blk_id == active_id) best = blk_dns
+                else if (target != "" && blk_iface == target && fallback == "") fallback = blk_dns
+            }
+            in_block = 0; blk_id = ""; blk_iface = ""; blk_dns = ""
+        }
+        /^Active default network: [0-9]+$/ { active_id = $4; next }
+        /NetworkAgentInfo\{network\{[0-9]+\}/ {
+            flush_block()
+            in_block = 1
+            tmp = $0
+            sub(/.*NetworkAgentInfo\{network\{/, "", tmp)
+            sub(/\}.*/, "", tmp)
+            blk_id = tmp
+        }
+        in_block {
+            if (blk_iface == "" && index($0, "InterfaceName: ")) {
+                v = substr($0, index($0, "InterfaceName: ") + 15)
+                sub(/[[:space:],}\]].*/, "", v)
+                blk_iface = v
+            }
+            if (blk_dns == "" && index($0, "DnsAddresses: [")) {
+                v = substr($0, index($0, "DnsAddresses: [") + 15)
+                sub(/\].*/, "", v)
+                blk_dns = pick_v4(v)
+            }
+        }
+        END {
+            flush_block()
+            if (best != "") print best
+            else if (fallback != "") print fallback
+        }
+    ' "$dump" 2>/dev/null | head -n 1)
+    if [ -z "$dns" ]; then
+        dns=$(/system/bin/getprop net.dns1 2>/dev/null | tr -d '\r\n ')
+        case "$dns" in
+            127.*|0.*|''|*[!0-9.]*) dns="" ;;
+        esac
+    fi
+    [ -n "$dns" ] && printf '%s\n' "$dns"
+}
+
+# Writes $RUNTIME_CONFIG_FILE from $ENGINE_CFG with the active interface's live
+# carrier/Wi-Fi DNS plugged into outbound-dns-1 ("localdns" or legacy "1.1.1.1").
+prepare_runtime_config() {
+    local active dns
+    active=$(get_active_interface 2>/dev/null || true)
+    dns=$(active_interface_dns_v4 "$active" 2>/dev/null || true)
+    if [ -n "$dns" ]; then
+        log "runtime outbound DNS: $dns (${active:-auto})"
+        awk -v dns="$dns" '
+            /"id"[[:space:]]*:[[:space:]]*"outbound-dns-1"/ { in_ob1 = 1 }
+            in_ob1 && /"address"[[:space:]]*:[[:space:]]*"(localdns|1\.1\.1\.1)"/ {
+                sub(/"(localdns|1\.1\.1\.1)"/, "\"" dns "\"")
+                in_ob1 = 0
+            }
+            /\}/ { in_ob1 = 0 }
+            { gsub(/"address"[[:space:]]*:[[:space:]]*"localdns"/, "\"address\": \"" dns "\""); print }
+        ' "$ENGINE_CFG" > "$RUNTIME_CONFIG_FILE.tmp" \
+            && chmod 600 "$RUNTIME_CONFIG_FILE.tmp" 2>/dev/null \
+            && mv -f "$RUNTIME_CONFIG_FILE.tmp" "$RUNTIME_CONFIG_FILE" \
+            && return 0
+    fi
+    cp -f "$ENGINE_CFG" "$RUNTIME_CONFIG_FILE" 2>/dev/null \
+        && chmod 600 "$RUNTIME_CONFIG_FILE" 2>/dev/null
+}
+
 launch_xray() {
-    local bb
+    local bb cfg_path
     # Keep FakeDNS domain<->IP maps across Xray restarts (lives in tmpfs $RUN_DIR,
     # so it clears automatically on reboot).
     touch "$FAKEDNS_MAPS_FILE" 2>/dev/null && chmod 600 "$FAKEDNS_MAPS_FILE" 2>/dev/null
+    if prepare_runtime_config; then
+        cfg_path="$RUNTIME_CONFIG_FILE"
+    else
+        cfg_path="$ENGINE_CFG"
+    fi
     bb=$(find_busybox)
     if [ -n "$bb" ] && "$bb" setuidgid "0:$XRAY_GID" true 2>/dev/null; then
-        MV_FAKEDNS_MAPS_FD=8 "$bb" setuidgid "0:$XRAY_GID"             "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$ENGINE_CFG"             </dev/null >"$XRAY_LOG" 2>&1 8<>"$FAKEDNS_MAPS_FILE" &
+        MV_FAKEDNS_MAPS_FD=8 "$bb" setuidgid "0:$XRAY_GID" \
+            "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$cfg_path" \
+            </dev/null >"$XRAY_LOG" 2>&1 8<>"$FAKEDNS_MAPS_FILE" &
     else
-        MV_FAKEDNS_MAPS_FD=8 "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$ENGINE_CFG"             </dev/null >"$XRAY_LOG" 2>&1 8<>"$FAKEDNS_MAPS_FILE" &
+        MV_FAKEDNS_MAPS_FD=8 "$BINDIR/xhuskydg_helper" openxtun "$TUN_NAME" "$BINDIR/xray" run -c "$cfg_path" \
+            </dev/null >"$XRAY_LOG" 2>&1 8<>"$FAKEDNS_MAPS_FILE" &
     fi
     XRAY_PID=$!
     echo "$XRAY_PID" > "$PIDFILE"

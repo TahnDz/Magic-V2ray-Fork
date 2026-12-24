@@ -255,6 +255,27 @@ class TriggerRuleTests(unittest.TestCase):
             res = subprocess.run([shutil.which("sh"), "-c", script], capture_output=True, text=True, timeout=5)
             self.assertEqual(res.stdout.strip().splitlines(), ["4", "1"])
 
+    def test_active_interface_dns_v4_extracts_carrier_dns(self):
+        dump = (
+            "1700000000\n"
+            "Active default network: 132\n"
+            "  NetworkAgentInfo{network{101} lp{{InterfaceName: rmnet_data1 "
+            "DnsAddresses: [ /116.98.212.54,/203.113.131.5 ] }}}\n"
+            "  NetworkAgentInfo{network{132} lp{{InterfaceName: rmnet_data5 "
+            "DnsAddresses: [ /2001:ee0:1880:3::fffb,/10.149.204.130,/10.149.204.128 ] }}}\n"
+        )
+        fn = _service_function(SERVICE_SOURCE, "active_interface_dns_v4")
+        with tempfile.TemporaryDirectory() as d:
+            df = Path(d) / "conn.dump"
+            df.write_text(dump)
+            script = (
+                'connectivity_dump_file() { printf "%s\\n" "' + str(df) + '"; }\n'
+                + fn + '\n'
+                + 'active_interface_dns_v4 rmnet_data5\n'
+            )
+            res = subprocess.run([shutil.which("sh"), "-c", script], capture_output=True, text=True, timeout=5)
+            self.assertEqual(res.stdout.strip(), "10.149.204.130")
+
     def test_disabled_trigger_does_not_restrict_manual_network(self):
         self.assertTrue(self.allows("wlan0", rules=["m|2|4|*|start|-|"], TRIGGER_ENABLED="false"))
 

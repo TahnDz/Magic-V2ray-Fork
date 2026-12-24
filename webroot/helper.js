@@ -43,6 +43,7 @@ function directSockopt() {
 // Merged into dns.hosts for every generated config in convert_uri_to_xray_json().
 const DEFAULT_DNS_HOSTS = {
     "localhost": ["127.0.0.1", "::1"], // Localhost
+    "localdns": ["1.1.1.1"], // Replaced at launch by active carrier/Wi-Fi DNS
     "ip6-localhost": ["::1"], // Localhost IPv6
     "domain:gateway-magic.huskydg.dpdns.org" : ["198.18.0.1", "fdfe:dcba:9876::1", "2001:db8:7872:6179::1"], // Magic gateway IP
     "domain:googleapis.cn": "googleapis.com",
@@ -1401,9 +1402,7 @@ function _dnsServerRouteTarget(addr) {
 // app queries, and always routed direct so dnsViaProxy / FakeDNS cannot deadlock
 // or slow down connecting to the proxy server.
 const DEFAULT_OUTBOUND_DNS = [
-    "1.1.1.1",
-    "https://one.one.one.one/dns-query",
-    "https://dns.google/dns-query"
+    "localdns"
 ];
 
 function _buildOutboundDnsServers() {
@@ -2351,10 +2350,18 @@ function convert_uri_to_xray_json(uri, optional_settings) {
         }
     }
 
-    // Outbound-resolve servers (purpose: ["outbound"]) in both modes: resolves
-    // the proxy server's own domain directly without hitting FakeDNS or looping
-    // through proxy DNS.
-    dnsServers.push(..._buildOutboundDnsServers());
+    // Restrict app/routing DNS servers to ["routing", "hijack"] so they never
+    // compete or deadlock with outbound-dns-1 when enableParallelQuery is true.
+    dnsServers = dnsServers.map(s => {
+        if (typeof s === "string") return { address: s, purpose: ["routing", "hijack"] };
+        if (s && typeof s === "object" && !s.purpose) return Object.assign({}, s, { purpose: ["routing", "hijack"] });
+        return s;
+    });
+    // Outbound-resolve server (purpose: ["outbound"]) right behind FakeDNS in
+    // both modes: resolves the proxy server's own domain via the active carrier /
+    // Wi-Fi DNS (replaced at launch in service.sh).
+    const fakeLead = (dnsServers[0] && typeof dnsServers[0] === "object" && dnsServers[0].address === "fakedns") ? 1 : 0;
+    dnsServers.splice(fakeLead, 0, ..._buildOutboundDnsServers());
 
     // routing.domainStrategy: honor an explicit Xray strategy from the Routing
     // tab; any other value (missing, corrupted, or the removed "auto" saved by

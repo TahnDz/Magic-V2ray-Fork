@@ -1,3 +1,22 @@
+# Magic V2Ray v1.30.4 Release Notes
+
+Fixes domain-based Spoof SNI / `decoy222` nodes (such as Viettel 0-balance
+SIM configs using `www.speedtest.net`) failing DNS resolution with
+`lookup ...: no such host`:
+
+- **Use live carrier/Wi-Fi DNS for `outbound-dns-1`:** `helper.js` now
+  places `localdns` first in `purpose: ["outbound"]` DNS servers, and
+  `service.sh` (`prepare_runtime_config`) resolves `localdns` (as well as
+  previously saved `outbound-dns-1` `1.1.1.1` entries) to the active
+  interface's live IPv4 DNS from `dumpsys connectivity` at Xray launch.
+  On 0-balance cellular SIMs where `1.1.1.1` / `8.8.8.8` are blocked,
+  carrier DNS resolves zero-rated proxy domains immediately while `1.1.1.1`
+  and DoH remain as fallbacks.
+- **Node HTTP/IP probe fixes:** throwaway probe instances in `main.js`
+  also substitute the live carrier DNS and run under `gid=9999` so
+  Check HTTP / Check IP works on 0-balance SIMs and `decoy222` nodes even
+  while Xray is running.
+
 # Magic V2Ray v1.30.3 Release Notes
 
 Fixes slow (15–20 s) auto-start when switching to SIM 1 / 0-balance mobile
