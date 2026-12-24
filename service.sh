@@ -32,36 +32,68 @@ CONFIG_NAME=config.v2.json
 SERVICE_LOCK_DIR="$DATADIR/service.lock"
 SERVICE_LOCK_PID="$SERVICE_LOCK_DIR/pid"
 
+# True only when a previous service.sh actually has a live control loop
+# listening on $STUB_DIR/run/control.pipe.
+existing_service_healthy() {
+    local cpid
+    [ -p "$STUB_DIR/run/control.pipe" ] || return 1
+    cpid=$(cat "$STUB_DIR/run/control_loop.pid" 2>/dev/null)
+    [ "$cpid" -gt 0 ] 2>/dev/null && [ -d "/proc/$cpid" ]
+}
+
+# Cleans orphaned service.sh monitors or a competing native xhuskydg_helper
+# daemon left behind after flashing without a reboot. Uses one `ps -ef | awk`
+# pass (~100 ms) instead of forking `tr` per /proc/<pid> (800+ forks = 20 s).
+cleanup_stale_daemons() {
+    local pids pid
+    pids=$(ps -ef 2>/dev/null | awk -v self="$$" -v parent="${PPID:-0}" '
+        $2 == self || $2 == parent || $2 == 1 { next }
+        /\/data\/adb\/modules\/magic_v2ray\/service\.sh/ ||
+        /xhuskydg_helper[[:space:]]+(service|logservice)/ ||
+        /xray[[:space:]]+run[[:space:]]+-c/ { print $2 }
+    ')
+    for pid in $pids; do
+        kill -9 "$pid" 2>/dev/null || true
+    done
+}
+
 acquire_service_lock() {
-    local attempt f pid cmd
+    local attempt lpid
     mkdir -p "$DATADIR"
     chmod 700 "$DATADIR" 2>/dev/null
     for attempt in 1 2 3 4 5; do
         : "$attempt"
+        if existing_service_healthy; then
+            echo "magic_v2ray service already running" >&2
+            return 1
+        fi
         if mkdir "$SERVICE_LOCK_DIR" 2>/dev/null; then
             printf '%s\n' "$$" > "$SERVICE_LOCK_PID"
+            cleanup_stale_daemons
             return 0
         fi
 
-        # A previous shell may have exited while its control child remains;
-        # inspect command lines before declaring the lock stale.
-        for f in /proc/[0-9]*/cmdline; do
-            pid=${f#/proc/}
-            pid=${pid%/cmdline}
-            [ "$pid" = "$$" ] && continue
-            cmd=$(tr '\0' ' ' < "$f" 2>/dev/null)
-            case "$cmd" in
-                *"/data/adb/modules/magic_v2ray/service.sh"*)
-                    echo "magic_v2ray service already running (pid $pid)" >&2
-                    return 1
-                    ;;
-            esac
-        done
+        # Another fresh service.sh may be mid-startup (takes ~1 s before
+        # creating control.pipe): wait briefly if its PID is alive.
+        lpid=$(cat "$SERVICE_LOCK_PID" 2>/dev/null)
+        if [ "$lpid" -gt 0 ] 2>/dev/null && [ -d "/proc/$lpid" ]; then
+            sleep 0.5
+            continue
+        fi
 
-        unlink "$SERVICE_LOCK_PID" 2>/dev/null || true
-        unlink "$SERVICE_LOCK_DIR/version" 2>/dev/null || true
-        rmdir "$SERVICE_LOCK_DIR" 2>/dev/null || sleep 0.1
+        # Lock holder is dead and control.pipe is gone -> stale lock.
+        rm -rf "$SERVICE_LOCK_DIR" 2>/dev/null || sleep 0.1
     done
+    # Last resort: force-claim if control.pipe is still not up
+    if existing_service_healthy; then
+        return 1
+    fi
+    cleanup_stale_daemons
+    rm -rf "$SERVICE_LOCK_DIR" 2>/dev/null || true
+    if mkdir "$SERVICE_LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "$SERVICE_LOCK_PID"
+        return 0
+    fi
     echo "could not acquire magic_v2ray service lock" >&2
     return 1
 }
@@ -2144,6 +2176,19 @@ loosen_rp_filter() {
 # Deliberately touches only the interface itself, never iptables/ip-rule, so
 # restart_xray's "leave routing rules untouched" contract still holds.
 # ---------------------------------------------------------------------------
+effective_tun_mtu() {
+    local m
+    m=$(query_settings mtu 2>/dev/null)
+    case "$m" in
+        ''|*[!0-9]*) m=1350 ;;
+    esac
+    if [ "$m" -lt 1280 ] || [ "$m" -gt 9000 ]; then
+        m=1350
+    fi
+    printf '%s
+' "$m"
+}
+
 configure_tun_iface() {
     local retry=0
     local max_retry=50
@@ -2165,9 +2210,11 @@ configure_tun_iface() {
     ipv6_enabled="$(setting_is_true enableIPv6 && echo true || echo false)"
 
     lock_xraytun0
-    # openxtun only does TUNSETIFF; it never sets an MTU, so this has to
-    # happen here (previously hev-socks5-tunnel's tunnel.yml set mtu: 8500).
-    $ip link set dev $TUN_NAME mtu 8500
+    local tun_mtu
+    tun_mtu=$(effective_tun_mtu)
+    # openxtun only does TUNSETIFF; set the real MTU from settings.mtu (default
+    # 1350; hardcoded 8500 caused gVisor TUN packet drops/resets on mobile links).
+    $ip link set dev $TUN_NAME mtu "$tun_mtu"
     $ip addr add 198.18.0.1/15 dev $TUN_NAME 2>/dev/null
     $ip link set dev $TUN_NAME up
     $ip route replace default dev $TUN_NAME table 100
@@ -2709,26 +2756,26 @@ active_interface_dns_v4() {
 # Writes $RUNTIME_CONFIG_FILE from $ENGINE_CFG with the active interface's live
 # carrier/Wi-Fi DNS plugged into outbound-dns-1 ("localdns" or legacy "1.1.1.1").
 prepare_runtime_config() {
-    local active dns
+    local active dns tun_mtu
     active=$(get_active_interface 2>/dev/null || true)
     dns=$(active_interface_dns_v4 "$active" 2>/dev/null || true)
-    if [ -n "$dns" ]; then
-        log "runtime outbound DNS: $dns (${active:-auto})"
-        awk -v dns="$dns" '
-            /"id"[[:space:]]*:[[:space:]]*"outbound-dns-1"/ { in_ob1 = 1 }
-            in_ob1 && /"address"[[:space:]]*:[[:space:]]*"(localdns|1\.1\.1\.1)"/ {
-                sub(/"(localdns|1\.1\.1\.1)"/, "\"" dns "\"")
-                in_ob1 = 0
-            }
-            /\}/ { in_ob1 = 0 }
-            { gsub(/"address"[[:space:]]*:[[:space:]]*"localdns"/, "\"address\": \"" dns "\""); print }
-        ' "$ENGINE_CFG" > "$RUNTIME_CONFIG_FILE.tmp" \
-            && chmod 600 "$RUNTIME_CONFIG_FILE.tmp" 2>/dev/null \
-            && mv -f "$RUNTIME_CONFIG_FILE.tmp" "$RUNTIME_CONFIG_FILE" \
-            && return 0
-    fi
-    cp -f "$ENGINE_CFG" "$RUNTIME_CONFIG_FILE" 2>/dev/null \
-        && chmod 600 "$RUNTIME_CONFIG_FILE" 2>/dev/null
+    tun_mtu=$(effective_tun_mtu)
+    [ -n "$dns" ] && log "runtime outbound DNS: $dns (${active:-auto}, tun_mtu=$tun_mtu)"
+    awk -v dns="$dns" -v mtu="$tun_mtu" '
+        /"id"[[:space:]]*:[[:space:]]*"outbound-dns-1"/ { in_ob1 = 1 }
+        in_ob1 && dns != "" && /"address"[[:space:]]*:[[:space:]]*"(localdns|1\.1\.1\.1)"/ {
+            sub(/"(localdns|1\.1\.1\.1)"/, "\"" dns "\"")
+            in_ob1 = 0
+        }
+        /\}/ { in_ob1 = 0 }
+        {
+            if (dns != "") gsub(/"address"[[:space:]]*:[[:space:]]*"localdns"/, "\"address\": \"" dns "\"")
+            gsub(/"mtu"[[:space:]]*:[[:space:]]*8500/, "\"mtu\": " mtu)
+            print
+        }
+    ' "$ENGINE_CFG" > "$RUNTIME_CONFIG_FILE.tmp" \
+        && chmod 600 "$RUNTIME_CONFIG_FILE.tmp" 2>/dev/null \
+        && mv -f "$RUNTIME_CONFIG_FILE.tmp" "$RUNTIME_CONFIG_FILE"
 }
 
 launch_xray() {

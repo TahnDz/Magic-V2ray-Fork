@@ -2418,7 +2418,7 @@ function convert_uri_to_xray_json(uri, optional_settings) {
                 "protocol": "tun",
                 "settings": {
                     "name": "xraytun0",
-                    "mtu": 8500
+                    "mtu": (() => { const m = parseInt(settings.mtu, 10); return (m >= 1280 && m <= 9000) ? m : 1350; })()
                 },
                 "sniffing": {
                     "enabled": sniffEnabled,

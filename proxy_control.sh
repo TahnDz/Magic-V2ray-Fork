@@ -46,13 +46,45 @@ control_loop_alive() {
     return 0
 }
 
+# If service.sh is not running (e.g. module flashed without a reboot, or
+# killed by another build), start it on demand and wait up to 5 s for its FIFO.
+ensure_service_running() {
+    local tries=0 start_lock="$DATADIR/service_start.lock"
+    control_loop_alive && return 0
+    [ -r "$MODDIR/service.sh" ] || return 1
+    # Only one caller spawns service.sh; concurrent callers just wait for its FIFO.
+    if mkdir "$start_lock" 2>/dev/null; then
+        nohup /system/bin/sh "$MODDIR/service.sh" </dev/null >/dev/null 2>&1 &
+        while [ "$tries" -lt 40 ]; do
+            sleep 0.25
+            if control_loop_alive; then
+                rmdir "$start_lock" 2>/dev/null || true
+                return 0
+            fi
+            tries=$((tries + 1))
+        done
+        rmdir "$start_lock" 2>/dev/null || true
+        return 1
+    fi
+    while [ "$tries" -lt 40 ]; do
+        sleep 0.25
+        control_loop_alive && return 0
+        tries=$((tries + 1))
+    done
+    # Stale start lock if still not alive
+    rmdir "$start_lock" 2>/dev/null || true
+    control_loop_alive
+}
+
 # Sends one command. Bounded by `timeout` as a second line of defence in case
 # the loop dies between the liveness check and the write.
 send_cmd() {
     local cmd="$1"
     if ! control_loop_alive; then
-        echo "service is not running; reboot to recover" >&2
-        return 1
+        if ! ensure_service_running; then
+            echo "service is not running; reboot to recover" >&2
+            return 1
+        fi
     fi
     if ! timeout 20 sh -c "echo '$cmd' > '$PIPE_FILE'"; then
         echo "timed out sending '$cmd' to the service" >&2

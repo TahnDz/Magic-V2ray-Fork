@@ -433,7 +433,7 @@ const CUSTOM_CONFIG_TEMPLATE = `{
     {
       "tag": "tun-in",
       "protocol": "tun",
-      "settings": { "name": "xraytun0", "mtu": 8500 },
+      "settings": { "name": "xraytun0", "mtu": 1350 },
       "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": false }
     }
   ],

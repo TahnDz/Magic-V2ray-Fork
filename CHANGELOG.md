@@ -1,3 +1,25 @@
+# Magic V2Ray v1.30.5 Release Notes
+
+Fixes trigger and manual Start becoming unavailable (`service is not
+running; reboot to recover`) after flashing without a reboot or when a
+stale daemon holds the service lock:
+
+- **Automatic service recovery in `proxy_control.sh`:** when
+  `control.pipe` is missing, `proxy_control.sh` now starts `service.sh` on
+  demand and waits up to 5 s for its control loop instead of failing with
+  `service is not running`.
+- **Health-checked service lock in `service.sh`:** `acquire_service_lock`
+  now verifies that `control.pipe` and `control_loop.pid` are actually
+  alive before refusing to start, and cleans up orphaned `service.sh`
+  subshells or competing `xhuskydg_helper service` processes.
+- **Fixed slow / failing image & parallel asset loads (TUN MTU 1350):**
+  `xraytun0` and `tun-in` were hardcoded to `mtu: 8500` instead of
+  honoring `settings.mtu` (default `1350`), which caused gVisor TUN
+  `connection reset` failures under concurrent app/browser connections
+  (8/8 parallel image loads timing out → 8/8 succeeding after switching
+  to `1350`). `prepare_runtime_config` also rewrites legacy `"mtu": 8500`
+  in existing saved configs at launch.
+
 # Magic V2Ray v1.30.4 Release Notes
 
 Fixes domain-based Spoof SNI / `decoy222` nodes (such as Viettel 0-balance
