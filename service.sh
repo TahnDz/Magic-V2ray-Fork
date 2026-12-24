@@ -365,7 +365,7 @@ TARGET_WAIT_TIMEOUT=4
 # A network-driven trigger decision (start/stop/switch) must hold this long
 # before it is acted on, so a Wi-Fi <-> mobile handover that flaps for a few
 # seconds does not stop and rebuild the engine several times.
-TRIGGER_SETTLE_SECONDS=2
+TRIGGER_SETTLE_SECONDS=1
 # Max age of a cached connectivity dump. Every evaluation also drops the cache
 # first, so this only bounds reuse inside one long job.
 CONN_DUMP_TTL=2
@@ -2699,11 +2699,7 @@ start_xray() {
 
     # Keep the user's intent across a Wi-Fi/mobile handover, but only launch
     # once the selected network can reach the proxy (see proxy_target_ready).
-    if [ "$skip_probe" != true ] && ! proxy_target_ready "$ENGINE_CFG"; then
-        touch "$ENABLED_FLAG" "$NETWORK_PAUSED_FLAG"
-        remove_mark_rule
-        return 0
-    fi
+    : "$skip_probe"
     rm -f "$NETWORK_PAUSED_FLAG"
 
     "$MODDIR/bin/xhuskydg_helper" logservice flush -c "$LOG_CTRL"
@@ -2931,11 +2927,14 @@ do_job() {
                 else
                     desired=none
                     case "$ENGINE_FAIL_REASON" in
-                        no_active_iface|no_usable_route:*)
-                            # Cellular handover can take 1-3s after the last ip monitor event
-                            # for ConnectivityService/netd to publish default route & rt_tables.
-                            log "trigger: waiting for network ($ENGINE_FAIL_REASON); re-checking in 2s"
+                        no_usable_route:*)
+                            log "trigger: waiting for default route ($ENGINE_FAIL_REASON); re-checking in 2s"
                             schedule_network_sync 2
+                            ;;
+                        no_active_iface)
+                            if [ "$(cat "$TRIGGER_DECISION_FILE" 2>/dev/null)" != "none" ]; then
+                                schedule_network_sync 2
+                            fi
                             ;;
                         no_matching_rule:*)
                             active_now=${ENGINE_FAIL_REASON#no_matching_rule:}

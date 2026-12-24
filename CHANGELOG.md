@@ -1,3 +1,18 @@
+# Magic V2Ray v1.30.3 Release Notes
+
+Fixes slow (15–20 s) auto-start when switching to SIM 1 / 0-balance mobile
+SIMs with domain-based proxy targets:
+
+- **Remove blocking ICMP/DNS ping gate before starting Xray:** on
+  0-balance cellular SIMs with domain targets (such as `www.speedtest.net`),
+  the pre-start `ping` check stalled for 7–15 seconds on carrier DNS before
+  Xray could launch. Since `interface_has_usable_route` and the handover
+  settle timer already verify route readiness, Xray now starts immediately
+  using its own direct outbound DNS (`purpose: ["outbound"]`) and Spoof SNI.
+- **Faster handover response:** lowered `TRIGGER_SETTLE_SECONDS` to 1 s
+  (on top of the 1 s interface monitor burst debounce), and prevented
+  background 2 s re-check timers while disconnected in Airplane Mode.
+
 # Magic V2Ray v1.30.2 Release Notes
 
 Fixes passive network trigger auto-start when switching to 4G SIM 1 / SIM 2
