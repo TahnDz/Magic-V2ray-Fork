@@ -93,10 +93,23 @@ send_cmd() {
     return 0
 }
 
-# `wait` is a no-op command used purely as a barrier: it is only consumed once
-# the loop has finished handling the command before it.
+# Synchronous barrier using a per-call reply FIFO (`ack:$$`). Because
+# service.sh keeps control.pipe open O_RDWR so concurrent commands are never
+# dropped, an explicit ack guarantees the command before it has finished.
 send_cmd_sync() {
+    local ack_fifo="$RUN_DIR/ack.$$" rc=0
     send_cmd "$1" || return 1
+    rm -f "$ack_fifo" 2>/dev/null
+    if [ -f "$RUN_DIR/control_ack" ] && mkfifo "$ack_fifo" 2>/dev/null; then
+        chmod 600 "$ack_fifo" 2>/dev/null
+        if send_cmd "ack:$$"; then
+            timeout 20 head -n 1 "$ack_fifo" >/dev/null 2>&1 || rc=1
+        else
+            rc=1
+        fi
+        rm -f "$ack_fifo" 2>/dev/null
+        return "$rc"
+    fi
     send_cmd "wait" || return 1
     return 0
 }

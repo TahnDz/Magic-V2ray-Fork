@@ -1,3 +1,20 @@
+# Magic V2Ray v1.30.6 Release Notes
+
+Fixes the passive network trigger stopping permanently after `service.sh`
+auto-starts on demand:
+
+- **Persistent RDWR FIFO in `service.sh` control loop:** previously the
+  control loop closed and re-opened `control.pipe` on every `read`, which
+  caused the kernel to discard buffered lines whenever two writers raced
+  (such as `proxy_control.sh trigger_apply` racing with the boot
+  sequencer's `start_monitor`), leaving `monitor_net_interfaces` never
+  started so network changes were never observed. Holding `control.pipe`
+  open `O_RDWR` on fd 7 prevents dropped commands, paired with a per-call
+  `ack:<pid>` reply FIFO in `proxy_control.sh` for synchronous barriers.
+- **Self-healing interface monitor (`ensure_iface_monitor`):** `trigger_apply`
+  and `trigger_info` also verify `monitor_net_interfaces` is alive and
+  restart it if it ever exited.
+
 # Magic V2Ray v1.30.5 Release Notes
 
 Fixes trigger and manual Start becoming unavailable (`service is not

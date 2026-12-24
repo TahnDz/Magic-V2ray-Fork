@@ -3045,6 +3045,18 @@ record_trigger_decision() {
     fi
 }
 
+ensure_iface_monitor() {
+    local force="${1:-false}"
+    if [ "$force" != true ] && [ "$IFACE_MONITOR_PID" -gt 0 ] 2>/dev/null         && [ -d "/proc/$IFACE_MONITOR_PID" ]; then
+        return 0
+    fi
+    stop_iface_monitor
+    monitor_net_interfaces &
+    IFACE_MONITOR_PID=$!
+    mount_proc_with_name "$IFACE_MONITOR_PID" "monitor_net_interfaces"
+    log "interface monitor running with pid $IFACE_MONITOR_PID"
+}
+
 do_job() {
     local content="$1" desired active_now
     case "$content" in
@@ -3053,6 +3065,18 @@ do_job() {
     esac
     case "$content" in
         wait)
+            return 0
+            ;;
+        ack:*)
+            local ack_id="${content#ack:}"
+            case "$ack_id" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ -p "$RUN_DIR/ack.$ack_id" ]; then
+                        timeout 2 sh -c "printf 'ok\n' > '$RUN_DIR/ack.$ack_id'" 2>/dev/null || true
+                    fi
+                    ;;
+            esac
             return 0
             ;;
         apply_cur_iface)
@@ -3143,6 +3167,7 @@ do_job() {
             # Trigger rules or the trigger switch were just saved: re-arm and
             # act on the active network right away (no settling for an
             # explicit user action).
+            ensure_iface_monitor false
             rm -f "$TRIGGER_SUPPRESSED_FLAG" "$MANUAL_START_FLAG"
             refresh_trigger_state
             network_trigger_enabled || return 0
@@ -3151,6 +3176,7 @@ do_job() {
             return 0
             ;;
         trigger_info)
+            ensure_iface_monitor false
             refresh_trigger_state
             write_trigger_info
             return 0
@@ -3240,11 +3266,7 @@ do_job() {
             return 0
             ;;
         start_monitor)
-            stop_iface_monitor
-            monitor_net_interfaces &
-            IFACE_MONITOR_PID=$!
-            mount_proc_with_name "$IFACE_MONITOR_PID" "monitor_net_interfaces"
-            log "interface monitor running with pid $IFACE_MONITOR_PID"
+            ensure_iface_monitor true
             return 0
             ;;
         stop_monitor)
@@ -3302,16 +3324,18 @@ do_job() {
     esac
 }
 
-# Control loop. Each iteration re-opens the FIFO, which blocks in the kernel
-# until a writer appears — no polling, no wakeups while idle.
+# Control loop. Keeps the FIFO open O_RDWR on fd 7 across iterations so
+# concurrent writers (boot sequencer, interface monitor, proxy_control.sh)
+# never lose buffered lines when a previous read closes the FIFO, while still
+# blocking in kernel pipe_read with zero wakeups when idle.
 {
+exec 7<>"$PIPE_FILE"
+touch "$RUN_DIR/control_ack"
 refresh_trigger_state
-while true; do
-    if read -r line < "$PIPE_FILE"; then
-        if [ -n "$line" ]; then
-            if ! do_job "$line"; then
-                log "unknown command: $line"
-            fi
+while read -r line <&7; do
+    if [ -n "$line" ]; then
+        if ! do_job "$line"; then
+            log "unknown command: $line"
         fi
     fi
 done
